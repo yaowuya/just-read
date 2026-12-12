@@ -1,0 +1,20 @@
+*.iml
+.gradle/
+.kotlin/
+/artifacts/
+/local.properties
+/.idea/
+.DS_Store
+/build/
+/app/build/
+/captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.keystore
+*.jks
+keystore.properties
+
+# Local design prototype includes third-party source configurations and access parameters.
+/docs/zhikanshu-design/

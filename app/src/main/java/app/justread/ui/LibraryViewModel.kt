@@ -1,0 +1,782 @@
+package app.justread.ui
+
+import android.app.Application
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import app.justread.JustReadApplication
+import app.justread.data.BackupCodec
+import app.justread.data.BackupPayload
+import app.justread.data.SearchProgress
+import app.justread.domain.Book
+import app.justread.domain.BookSource
+import app.justread.domain.ReaderSettings
+import app.justread.importing.EpubImporter
+import app.justread.importing.ImportedBook
+import app.justread.importing.TxtImporter
+import app.justread.source.SearchHit
+import app.justread.source.SourceImport
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.util.UUID
+
+sealed interface BackupState {
+    data object Idle : BackupState
+    data object Reading : BackupState
+    data object Restoring : BackupState
+    data class Preview(val payload: BackupPayload) : BackupState
+    data class Done(val added: Int) : BackupState
+    data class Failed(val reason: String) : BackupState
+}
+
+class LibraryViewModel(app: Application) : AndroidViewModel(app) {
+    private val repository = (app as JustReadApplication).repository
+    val library = repository.state
+
+    var message by mutableStateOf<String?>(null)
+    var busy by mutableStateOf(false)
+    var stagedBooks by mutableStateOf<List<ImportedBook>?>(null)
+    var stagedSources by mutableStateOf<List<BookSource>?>(null)
+    var sourceInputError by mutableStateOf<String?>(null)
+        private set
+    var skippedSources by androidx.compose.runtime.mutableIntStateOf(0)
+    var skippedReasons by mutableStateOf<Map<String, Int>>(emptyMap())
+        private set
+    var hits by mutableStateOf<List<SearchHit>>(emptyList())
+    var backupState by mutableStateOf<BackupState>(BackupState.Idle)
+        private set
+    private var backupStage: Job? = null
+    private var importStage: Job? = null
+    private var sourceStage: Job? = null
+    private var searchJob: Job? = null
+    private var loadJob: Job? = null
+    private var activeWorks = 0
+    private val prefetchJobs = mutableMapOf<String, Job>()
+    private val positions = Channel<PositionUpdate>(Channel.UNLIMITED)
+    var searchPending by mutableStateOf(false)
+        private set
+    var searchProgress by mutableStateOf<SearchProgress?>(null)
+        private set
+    var activeQuery by mutableStateOf("")
+        private set
+    var searchPage by androidx.compose.runtime.mutableIntStateOf(1)
+        private set
+    private var searchScope: Set<String>? = null
+
+    init {
+        retryLibrary()
+        viewModelScope.launch {
+            for (position in positions) {
+                try {
+                    repository.savePosition(position.id, position.chapter, position.paragraph, position.offset, position.chapterId)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    message = "未能保存阅读位置。"
+                }
+            }
+        }
+    }
+
+    fun retryLibrary() {
+        if (loadJob?.isActive == true) return
+        repository.markLoadFailed(null)
+        loadJob = viewModelScope.launch {
+            try {
+                repository.load()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                repository.markLoadFailed(error.message ?: "暂时无法打开本地书库。")
+                return@launch
+            }
+            work { repository.runDueChecks() }
+        }
+    }
+
+    fun clearMessage() {
+        message = null
+    }
+
+    internal fun saveRule(rule: app.justread.domain.TextRule, done: () -> Unit = {}) = work {
+        repository.saveTextRule(rule)
+        done()
+    }
+
+    internal fun moveRule(id: String, step: Int) = work { repository.shiftTextRule(id, step) }
+
+    internal suspend fun addRules(rules: List<app.justread.domain.TextRule>) = repository.addTextRules(rules)
+
+    fun deleteTextRule(id: String) = work { repository.deleteTextRule(id) }
+
+    fun saveWebDav(endpoint: String) = work {
+        repository.saveWebDav(endpoint)
+        message = if (endpoint.isBlank()) "已清除本机地址。" else "地址已保存到本机，不会连接服务器。"
+    }
+
+    fun setWebDavAutomatic(enabled: Boolean) = work {
+        repository.setWebDavAutomatic(enabled)
+        message = "只记住了这个偏好，没有开始上传。"
+    }
+
+    fun saveRss(url: String, name: String) = work {
+        repository.saveRss(
+            app.justread.domain.RssSource(url = url.trim(), name = name.trim().ifBlank { url.trim() }),
+        )
+        message = "订阅已保存在本机。"
+    }
+
+    fun saveRssJson(text: String) = work { saveRssFromText(text) }
+
+    fun deleteRss(url: String) = work { repository.deleteRss(url) }
+
+    var debugText by mutableStateOf<String?>(null)
+    var debugLog by mutableStateOf<List<String>>(emptyList())
+    var exploreHits by mutableStateOf<List<app.justread.source.SearchHit>>(emptyList())
+
+    fun saveSubscription(name: String, url: String, type: Int) = work {
+        repository.saveSubscription(name, url, type)
+        message = "订阅定义已保存在本机，不会自动更新。"
+    }
+
+    fun deleteSubscription(id: Long) = work { repository.deleteSubscription(id) }
+
+    fun deleteSubscriptions(items: List<app.justread.domain.SubscriptionDef>) = work {
+        val count = repository.deleteSubscriptions(items)
+        message = "已删除 $count 条订阅定义，导入的内容仍保留。"
+    }
+
+    internal fun fetchSubscription(id: Long, onPrepared: (app.justread.rss.SubscriptionPreview) -> Unit) = launchWork {
+        val def = library.value.file.subscriptions.find { it.id == id } ?: error("找不到这条订阅。")
+        check(def.type in 0..3 && app.justread.rss.SubscriptionDefinitions.urlKey(def.url) != null) { "订阅定义无效。" }
+        val limit = if (def.type == 0 || def.type == 3) SourceImport.MAX_BYTES else app.justread.rss.SubscriptionPreview.MAX_BYTES
+        val text = repository.fetchText(def.url, limit)
+        val preview = withContext(Dispatchers.Default) { app.justread.rss.SubscriptionPreview.parse(def.type, text) }
+        if (def !in library.value.file.subscriptions) error("订阅定义已变化，请重试。")
+        if (preview is app.justread.rss.SubscriptionPreview.Books) {
+            cancelSources()
+            stagedSources = preview.draft.sources
+            skippedSources = preview.draft.skipped
+            skippedReasons = preview.draft.reasons
+        }
+        onPrepared(preview)
+    }
+
+    internal suspend fun commitSubscription(
+        preview: app.justread.rss.SubscriptionPreview.Batch,
+        from: app.justread.domain.SubscriptionDef?,
+    ) {
+        if (from != null && from !in library.value.file.subscriptions) error("订阅定义已变化，请重新获取。")
+        message = when (preview) {
+            is app.justread.rss.SubscriptionPreview.Definitions -> {
+                repository.importSubscriptions(preview.definitions)
+                "已保存 ${preview.definitions.size} 条订阅定义。"
+            }
+            is app.justread.rss.SubscriptionPreview.Feeds -> {
+                repository.saveRssBatch(preview.sources)
+                "已保存 ${preview.sources.size} 个订阅源。"
+            }
+            is app.justread.rss.SubscriptionPreview.Rules -> {
+                val rules = preview.entries.map { it.original.toMutableMap().apply {
+                    put("isRegex", kotlinx.serialization.json.JsonPrimitive(false))
+                } }.map { kotlinx.serialization.json.JsonObject(it) }
+                val accepted = app.justread.data.parseReplacementRules(kotlinx.serialization.json.JsonArray(rules).toString(), false)
+                check(accepted.size == preview.entries.size) { "所选规则已失效，请重新预览。" }
+                repository.addTextRules(accepted)
+                "已导入 ${accepted.size} 条字面替换规则。"
+            }
+        }
+    }
+
+    private suspend fun saveRssFromText(text: String) {
+        val rows = withContext(Dispatchers.Default) { app.justread.rss.FeedDefinitions.parse(text) }
+        repository.saveRssBatch(rows)
+        message = "已保存 ${rows.size} 个订阅源。"
+    }
+
+    fun updateContentRule(url: String, contentRule: String) = work {
+        repository.updateContentRule(url, contentRule)
+        message = "正文规则已保存。"
+    }
+
+    fun updateSource(url: String, name: String, group: String, searchUrl: String, exploreUrl: String, comment: String) = work {
+        repository.updateSource(url, name, group, searchUrl, exploreUrl, comment)
+        message = "书源已更新。"
+    }
+
+    private data class ExploreRequest(val source: String, val template: String, val page: Int = 1)
+    private var currentExplore by mutableStateOf<ExploreRequest?>(null)
+    private var exploreJob: Job? = null
+    val exploreHasNext get() = currentExplore?.template?.contains("{{page}}") == true
+
+    fun openExplore(sourceUrl: String, pageUrl: String) {
+        closeExplore()
+        requestExplore(ExploreRequest(sourceUrl, pageUrl))
+    }
+
+    fun nextExplore() {
+        val request = currentExplore ?: return
+        if (exploreHasNext) requestExplore(request.copy(page = request.page + 1))
+    }
+
+    fun closeExplore() {
+        exploreJob?.cancel()
+        exploreHits = emptyList()
+        currentExplore = null
+    }
+
+    private fun requestExplore(request: ExploreRequest) {
+        exploreJob?.cancel()
+        exploreJob = launchWork {
+            val target = request.template.replace("{{page}}", request.page.toString())
+            val result = repository.explore(request.source, target)
+            val combined = (exploreHits + result).distinctBy { it.sourceUrl to it.bookUrl }
+            if (combined.size == exploreHits.size) {
+                message = if (request.page == 1) "这个分类没有解析出书目。" else "没有更多结果。"
+                currentExplore = null
+            } else {
+                currentExplore = request
+                exploreHits = combined
+            }
+        }
+    }
+
+    fun debugSource(url: String) = work {
+        val source = library.value.file.sources.find { it.url == url } ?: error("书源不在本机。")
+        debugText = null
+        val started = System.currentTimeMillis()
+        val line = withContext(Dispatchers.IO) {
+            val template = app.justread.source.RuleEngine.searchTargets(source.searchUrl).firstOrNull()
+                ?: error("此书源没有搜索地址。")
+            val request = app.justread.source.RuleEngine.planRequest(source.url, source.rawJson, template, mapOf("key" to "的", "page" to "1"))
+            val response = app.justread.source.SourceHttp().execute(request, source.url)
+            val elapsed = System.currentTimeMillis() - started
+            "${request.method} ${response.finalUrl.substringBefore('?')} · HTTP ${response.status} · ${elapsed}ms · ${response.text.length} 字\n${response.text.take(800)}"
+        }
+        debugText = line
+        debugLog = (listOf(line) + debugLog).take(8)
+    }
+
+    fun updateSourceRules(url: String, bookList: String, chapterList: String, content: String) = work {
+        repository.updateSourceRules(url, bookList, chapterList, content)
+        message = "规则已保存。"
+    }
+
+    fun updateRuleField(url: String, section: String, field: String, value: String) = work {
+        repository.updateRuleField(url, section, field, value)
+        message = "规则已保存。"
+    }
+
+    fun updateSubscription(id: Long, name: String, url: String, type: Int) = work {
+        repository.updateSubscription(id, name, url, type)
+        message = "订阅定义已更新。"
+    }
+
+    fun moveSubscription(id: Long, up: Boolean) = work { repository.moveSubscription(id, up) }
+
+    fun updateCheckPlan(enabled: Boolean, hours: Int, retry: Boolean) = work {
+        val current = library.value.file.checkPlan
+        repository.updateCheckPlan(current.copy(enabled = enabled, intervalHours = hours, retryTransient = retry))
+        message = if (enabled) "应用打开时会按间隔检查已启用的书源。" else "已关闭定时校验。"
+    }
+
+    internal fun addMark(target: app.justread.data.MarkTarget, color: String, note: String, onSaved: () -> Unit) = work {
+        repository.addMark(target, color, note)
+        message = "标注已留在本机。"
+        onSaved()
+    }
+
+    fun deleteMark(mark: app.justread.domain.ReaderMark, undo: Boolean = false, onDone: () -> Unit) = work {
+        repository.deleteMark(mark, undo)
+        onDone()
+    }
+
+    internal suspend fun clearCached(book: Book, reading: Int, indexes: Set<Int>): Int {
+        prefetchJobs.remove(book.id)?.cancel()
+        return repository.clearCachedChapters(book, reading, indexes)
+    }
+
+    internal suspend fun cacheAhead(
+        book: Book, start: Int, count: Int, stopped: () -> Boolean,
+        report: (app.justread.reader.CacheProgress) -> Unit,
+    ) {
+        prefetchJobs.remove(book.id)?.cancel()
+        app.justread.reader.ChapterCache.download(book, start, count, { library.value.file }, repository::unmetered, stopped, report) { index ->
+            // Recheck Wi-Fi inside the chapter lock as well, after waiting for another request.
+            repository.ensureChapter(book.id, index, userInitiated = false).isNotEmpty()
+        }
+    }
+
+    internal val sourceChanges = SourceChangeSession(repository, viewModelScope)
+    internal fun saveChangeSettings(value: app.justread.domain.ChangeSourceSettings) = work { repository.setChangeSettings(value) }
+
+    internal suspend fun applyChange(
+        plan: app.justread.data.SourceChange, picked: app.justread.data.Candidate, mode: String,
+        options: app.justread.domain.ChangeSourceSettings, confirm: app.justread.data.ConfirmChapter,
+    ): Book? {
+        prefetchJobs.remove(plan.book.id)?.cancel()
+        return repository.applyChange(plan.book, picked, mode, options, confirm)
+    }
+
+    fun switchSource(bookId: String, hit: SearchHit, mode: String, confirm: app.justread.data.ConfirmChapter, onDone: (Book) -> Unit) = work {
+        prefetchJobs.remove(bookId)?.cancel()
+        val book = repository.switchSource(bookId, hit, mode, confirm) ?: return@work
+        onDone(book)
+        message = when (mode) {
+            "chapter" -> "已更新本章正文。"
+            "copy" -> "已另存《${book.title}》。"
+            else -> "已更换《${book.title}》的书源。"
+        }
+    }
+
+    internal fun setSourceListSort(sort: String) = work { repository.setSourceListSort(sort) }
+
+    internal fun groupSourcesByDomain(enabled: Boolean) = work { repository.groupSourcesByDomain(enabled) }
+
+    internal fun moveSource(url: String, move: app.justread.data.SourceMove, anchor: String?) = work {
+        repository.moveSource(url, move, anchor)
+    }
+
+    internal suspend fun changeSources(selected: List<BookSource>, change: app.justread.data.SourceListChange): Int =
+        repository.changeSources(selected, change)
+
+    internal data class CheckProgress(val scope: String, val done: Int, val total: Int, val cancelling: Boolean = false)
+
+    private var manualChecks: Job? = null
+    internal var checkProgress by mutableStateOf<CheckProgress?>(null)
+        private set
+
+    internal fun checkSources(selected: List<BookSource>, scope: String) {
+        if (checkProgress != null) return
+        val targets = selected.filter { it.enabled }.distinctBy { it.url }
+        if (targets.isEmpty()) return
+        val start = CheckProgress(scope, 0, targets.size)
+        checkProgress = start
+        manualChecks = launchWork {
+            try {
+                val count = repository.checkSources(targets) { done -> checkProgress = start.copy(done = done) }
+                message = "已检测 $count 个书源。" + if (count < targets.size) "已跳过配置有变化的书源。" else ""
+            } catch (cancelled: CancellationException) {
+                message = "已取消书源检测。"
+                throw cancelled
+            } finally {
+                checkProgress = null
+            }
+        }
+    }
+
+    internal fun cancelSourceChecks() {
+        val progress = checkProgress ?: return
+        checkProgress = progress.copy(cancelling = true)
+        manualChecks?.cancel()
+    }
+
+    fun checkSources(url: String?) = work {
+        val count = repository.checkSources(url?.let { setOf(it) })
+        message = if (count == 0) "没有可检查的书源。" else "已检查 $count 条书源。"
+    }
+
+    suspend fun openFeed(source: app.justread.domain.RssSource, page: Int): app.justread.rss.RssPage {
+        val template = source.sortUrl.lineSequence().firstOrNull { it.isNotBlank() }?.substringAfter("::", source.url) ?: source.url
+        val url = app.justread.rss.RssFeedParser.pageUrl(template, page, source.url) ?: source.url
+        return repository.loadRss(source, url)
+    }
+
+    suspend fun openArticle(source: app.justread.domain.RssSource, url: String) = repository.loadArticle(source, url)
+
+    fun chooseWelcome(withSamples: Boolean) = work { repository.chooseWelcome(withSamples) }
+
+    fun addCatalog(id: String, onOpen: (Book) -> Unit) = work {
+        val book = repository.addCatalogBook(id)
+        onOpen(book)
+    }
+
+    fun stageImport(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        importStage?.cancel()
+        stagedBooks = null
+        importStage = launchWork {
+            if (uris.size > 5) error("一次最多导入 5 个文件。")
+            val batch = withContext(Dispatchers.IO) {
+                val parsed = mutableListOf<ImportedBook>()
+                val problems = mutableListOf<String>()
+                var total = 0L
+                for (uri in uris) {
+                    val name = displayName(uri)
+                    try {
+                        val epub = name.endsWith(".epub", true)
+                        if (!epub && !name.endsWith(".txt", true)) error("只支持 TXT 或 EPUB 本地书籍。")
+                        val bytes = readUri(uri, if (epub) EpubImporter.MAX_BYTES else TxtImporter.MAX_BYTES)
+                        total += bytes.size
+                        if (total > 32 * 1024 * 1024) error("这一批文件合计不能超过 32 MiB。")
+                        val id = "local-${UUID.randomUUID()}"
+                        val now = System.currentTimeMillis()
+                        parsed += if (epub) EpubImporter.parse(bytes, name, id, now) else TxtImporter.parse(bytes, name, id, now)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        problems += "$name：${error.message ?: "无法读取"}"
+                    }
+                }
+                parsed to problems
+            }
+            if (batch.first.isEmpty()) error(batch.second.firstOrNull() ?: "没有可导入的书籍。")
+            stagedBooks = batch.first
+            if (batch.second.isNotEmpty()) message = "已跳过 ${batch.second.size} 个文件。${batch.second.first()}"
+        }
+    }
+
+    fun confirmImport() = work {
+        val pending = stagedBooks ?: return@work
+        val added = repository.addImported(pending)
+        stagedBooks = null
+        message = when {
+            added == 0 -> "所选书籍已在书架中。"
+            pending.size == 1 -> "已放入《${pending.first().book.title}》。"
+            else -> "已导入 $added 本书。"
+        }
+    }
+
+    fun cancelImport() {
+        importStage?.cancel()
+        stagedBooks = null
+    }
+
+    fun removeBook(id: String) = work { repository.removeBook(id) }
+    fun removeBooks(ids: List<String>) = work { repository.removeBooks(ids) }
+    fun restoreShelf(ids: List<String>) = work { repository.restoreShelf(ids) }
+    fun setPinned(ids: List<String>, pinned: Boolean) = work { repository.setPinned(ids, pinned) }
+
+    fun setFinished(id: String, finished: Boolean) = work { repository.setFinished(id, finished) }
+    fun finishBooks(ids: List<String>) = work { repository.finishBooks(ids.toSet()) }
+
+    fun savePosition(id: String, chapter: Int, paragraph: Int, characterOffset: Int = 0) {
+        val chapterId = library.value.file.books.firstOrNull { it.id == id }?.chapters?.getOrNull(chapter)?.id ?: return
+        positions.trySend(PositionUpdate(id, chapter, paragraph, characterOffset, chapterId))
+    }
+
+    suspend fun paragraphs(bookId: String, chapterId: String) = repository.paragraphs(bookId, chapterId)
+
+    suspend fun ensureChapter(bookId: String, index: Int) = repository.ensureChapter(bookId, index, true)
+
+    suspend fun refreshChapter(bookId: String, index: Int) = repository.refreshChapter(bookId, index)
+
+    fun prefetch(bookId: String, index: Int) {
+        prefetchJobs.remove(bookId)?.cancel()
+        val book = library.value.file.books.find { it.id == bookId } ?: return
+        if (!book.remote) return
+        prefetchJobs[bookId] = viewModelScope.launch {
+            val neighbors = buildList {
+                add(index + 1)
+                add(index - 1)
+                for (step in 2..10) add(index + step)
+                for (step in 2..10) add(index - step)
+            }.filter { it in book.chapters.indices }.take(10)
+            for (target in neighbors) {
+                val chapter = book.chapters[target]
+                if (chapter.cached || chapter.volume || chapter.locked) continue
+                try {
+                    repository.ensureChapter(bookId, target, false)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // The reader can still fetch this chapter on demand.
+                }
+            }
+        }
+    }
+
+    fun bookmark(bookId: String, chapter: Int, paragraph: Int, quote: String, characterOffset: Int = 0) = work {
+        repository.addNote(bookId, chapter, paragraph, quote, "", characterOffset)
+        message = "已收藏这段。"
+    }
+
+    fun addThought(bookId: String, chapter: Int, paragraph: Int, quote: String, body: String,
+                   characterOffset: Int = 0, draftKey: String? = null, onSaved: () -> Unit = {}) = work {
+        if (body.isBlank()) error("先写下一句想法。")
+        repository.addNote(bookId, chapter, paragraph, quote, body.trim(), characterOffset, draftKey)
+        message = "想法已留在本机。"
+        onSaved()
+    }
+
+    fun updateNote(id: String, body: String, onSaved: () -> Unit) = work {
+        repository.updateNote(id, body)
+        onSaved()
+    }
+
+    fun saveNoteDraft(key: String, body: String) = work { repository.saveNoteDraft(key, body) }
+
+    fun switchArchive(bookId: String, variantId: String, confirm: app.justread.data.ConfirmChapter, onDone: (Book) -> Unit) = work {
+        prefetchJobs.remove(bookId)?.cancel()
+        val book = repository.switchArchive(bookId, variantId, confirm) ?: return@work
+        onDone(book)
+        message = "已切换归档来源。"
+    }
+
+    fun deleteNote(id: String) = work { repository.deleteNote(id) }
+    fun restoreNotes(items: List<app.justread.domain.Note>) = work { repository.restoreNotes(items) }
+    fun deleteHistory(ids: Set<String>) = work { repository.deleteHistory(ids) }
+    suspend fun loadFeedUrl(source: app.justread.domain.RssSource, url: String) = repository.loadRss(source, url)
+
+    fun updateSettings(settings: ReaderSettings) = work { repository.updateSettings(settings) }
+
+    fun setGrid(grid: Boolean) = work { repository.setShelfGrid(grid) }
+    fun setAppearance(mode: String) = work { repository.setAppearance(mode) }
+    fun setShelfFilter(filter: String) = work { repository.setShelfFilter(filter) }
+    fun setShelfSort(sort: String) = work { repository.setShelfSort(sort) }
+    fun clearSearchHistory() = work { repository.clearSearchHistory() }
+
+    fun savePreset(name: String) = work { repository.savePreset(name) }
+
+    fun deletePreset(id: String) = work { repository.deletePreset(id) }
+
+    fun applyPreset(id: String) = work { repository.applyPreset(id) }
+
+    internal fun moveBooks(ids: Set<String>, target: String?) = work { repository.moveBooks(ids, target) }
+    internal fun shiftGroup(id: String, step: Int) = work { repository.shiftGroup(id, step) }
+
+    fun createGroup(name: String) = work { repository.createGroup(name) }
+
+    fun renameGroup(id: String, name: String) = work { repository.renameGroup(id, name) }
+
+    fun deleteGroup(id: String) = work { repository.deleteGroup(id) }
+
+    fun toggleGroup(bookId: String, groupId: String) = work { repository.toggleGroup(bookId, groupId) }
+
+    fun stageSources(text: String) = stageSourceInput { text }
+
+    fun stageSourceFile(uri: Uri) = stageSourceInput {
+        withContext(Dispatchers.IO) { readUri(uri, SourceImport.MAX_BYTES).toString(Charsets.UTF_8) }
+    }
+
+    fun stageSourceUrl(url: String) = stageSourceInput {
+        repository.fetchText(url.trim(), SourceImport.MAX_BYTES)
+    }
+
+    private fun stageSourceInput(read: suspend () -> String) {
+        cancelSources()
+        sourceStage = launchWork {
+            try {
+                val draft = withContext(Dispatchers.IO) { SourceImport.parse(read()) }
+                stagedSources = draft.sources
+                skippedSources = draft.skipped
+                skippedReasons = draft.reasons
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                // A snackbar behind a modal sheet is not visible. Keep the reason with its input.
+                sourceInputError = when (failure) {
+                    is app.justread.source.SourceTransportException -> "${failure.message}可重试，或选择已下载的 JSON 文件。"
+                    is IllegalStateException -> failure.message ?: "书源内容无效。"
+                    else -> "无法读取书源，请重新选择文件或检查链接。"
+                }
+            }
+        }
+    }
+
+    fun confirmSources(selected: Set<String>) = work {
+        val chosen = stagedSources.orEmpty().filter { it.url in selected }.distinctBy { it.url }
+        if (chosen.isEmpty()) error("先选择要保存的书源。")
+        repository.replaceSources(chosen)
+        stagedSources = null
+        skippedSources = 0
+        message = "已处理 ${chosen.size} 条书源配置。"
+    }
+
+    fun cancelSources() {
+        sourceStage?.cancel()
+        sourceInputError = null
+        skippedReasons = emptyMap()
+        stagedSources = null
+        skippedSources = 0
+    }
+
+    fun deleteSource(url: String) = work { repository.deleteSource(url) }
+    suspend fun deleteSources(urls: Set<String>) = repository.deleteSources(urls)
+    suspend fun undoSourceChange(items: List<BookSource>, deleted: Boolean): Int = repository.undoSourceChange(items, deleted)
+    fun setSourceEnabled(url: String, enabled: Boolean) = work { repository.setSourceEnabled(url, enabled) }
+    suspend fun setSourcesEnabled(urls: Set<String>, enabled: Boolean) = repository.setSourcesEnabled(urls, enabled)
+
+    fun searchSources(keyword: String, scope: Set<String>? = null, append: Boolean = false) {
+        val query = keyword.trim().take(160)
+        if (query.isEmpty()) return
+        searchJob?.cancel()
+        val page = if (append && activeQuery == query && searchScope == scope) searchPage + 1 else 1
+        val previous = if (page == 1) emptyList() else hits
+        activeQuery = query
+        searchScope = scope
+        searchProgress = null
+        hits = previous
+        searchPending = true
+        searchJob = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+                if (page == 1) repository.rememberSearch(query)
+                val results = app.justread.data.SearchAccumulator(previous)
+                repository.search(query, page, scope) { progress ->
+                    searchProgress = progress
+                    results.add(progress.added, android.os.SystemClock.elapsedRealtime(), progress.done == progress.total)
+                        ?.let { hits = it }
+                }
+                searchPage = page
+                if (hits.isEmpty() && searchProgress?.let { it.failures > 0 } == true) {
+                    message = searchProgress?.error ?: "未能连接所选书源。"
+                } else if (page > 1 && hits.size == previous.size) message = "没有更多结果。"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                message = failure.message ?: "搜索失败。"
+            } finally {
+                if (searchJob === coroutineContext[Job]) searchPending = false
+            }
+        }
+        searchJob?.start()
+    }
+
+    fun cancelSearch() {
+        searchJob?.cancel()
+        searchPending = false
+    }
+
+    internal suspend fun previewRemote(hit: SearchHit): Book = repository.preview(hit)
+    internal suspend fun addRemote(book: Book): Book = repository.addPreview(book)
+    internal fun refreshCover(book: Book) = work {
+        repository.refreshCover(book)
+        message = "封面已刷新。"
+    }
+
+    fun record(book: Book, chapter: Int, type: String) {
+        viewModelScope.launch { runCatching { repository.record(book, chapter, type) } }
+    }
+
+    suspend fun searchInBook(book: Book, query: String): List<BookMatch> {
+        val needle = query.trim()
+        if (needle.isEmpty()) return emptyList()
+        val matches = mutableListOf<BookMatch>()
+        var scanned = 0
+        for ((index, chapter) in book.chapters.withIndex()) {
+            if (!chapter.cached) continue
+            val body = repository.paragraphs(book.id, chapter.id)
+            scanned += body.sumOf { it.length }
+            if (scanned > 4 * 1024 * 1024) break
+            body.forEachIndexed { paragraph, text ->
+                val at = text.indexOf(needle)
+                if (at >= 0 && matches.size < 100) {
+                    val start = (at - 12).coerceAtLeast(0)
+                    val end = (at + needle.length + 18).coerceAtMost(text.length)
+                    matches += BookMatch(index, paragraph, chapter.title, text.substring(start, end))
+                }
+            }
+        }
+        return matches
+    }
+
+    fun exportBackup(password: CharArray?): ByteArray = repository.exportBackup(password)
+
+    fun stageBackup(uri: Uri, password: CharArray?) {
+        if (backupState == BackupState.Restoring) return
+        cancelBackup()
+        backupState = BackupState.Reading
+        backupStage = viewModelScope.launch {
+            try {
+                val payload = withContext(Dispatchers.IO) {
+                    BackupCodec.decode(readUri(uri, BackupCodec.MAX_FILE_BYTES), password)
+                }
+                backupState = BackupState.Preview(payload)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                backupState = BackupState.Failed(if (failure is IllegalStateException) failure.message ?: "备份无效。" else "无法读取所选文件。")
+            } finally {
+                password?.fill('\u0000')
+            }
+        }
+    }
+
+    fun confirmBackup(includeSettings: Boolean) {
+        val payload = (backupState as? BackupState.Preview)?.payload ?: return
+        backupState = BackupState.Restoring
+        backupStage = viewModelScope.launch {
+            try {
+                backupState = BackupState.Done(repository.restore(payload, includeSettings))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                backupState = BackupState.Failed("恢复未完成，请检查文件内容和可用空间。")
+            }
+        }
+    }
+
+    fun cancelBackup() {
+        if (backupState == BackupState.Restoring) return
+        backupStage?.cancel()
+        backupState = BackupState.Idle
+    }
+
+    private fun readUri(uri: Uri, limit: Int): ByteArray {
+        return getApplication<Application>().contentResolver.openInputStream(uri)?.use { readBounded(it, limit) }
+            ?: error("无法读取所选文件。")
+    }
+
+    private fun readBounded(input: InputStream, limit: Int): ByteArray {
+        val buffer = ByteArray(16 * 1024)
+        val result = ByteArrayOutputStream()
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            if (result.size() + count > limit) error("文件超过 ${limit / (1024 * 1024)} MiB。")
+            result.write(buffer, 0, count)
+        }
+        return result.toByteArray()
+    }
+
+    private fun displayName(uri: Uri): String {
+        val resolver = getApplication<Application>().contentResolver
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (index >= 0) return cursor.getString(index) ?: "未命名.txt"
+            }
+        }
+        return uri.lastPathSegment ?: "未命名.txt"
+    }
+
+    private fun work(block: suspend () -> Unit) {
+        launchWork(block)
+    }
+
+    private fun launchWork(block: suspend () -> Unit): Job = viewModelScope.launch {
+        activeWorks++
+        busy = true
+        try {
+            block()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            message = error.message ?: "没有完成。"
+        } finally {
+            activeWorks--
+            busy = activeWorks > 0
+        }
+    }
+
+    private data class PositionUpdate(val id: String, val chapter: Int, val paragraph: Int, val offset: Int, val chapterId: String)
+
+
+}
+
+data class BookMatch(
+    val chapterIndex: Int,
+    val paragraphIndex: Int,
+    val chapterTitle: String,
+    val snippet: String,
+)
