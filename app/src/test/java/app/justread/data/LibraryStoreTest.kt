@@ -44,6 +44,41 @@ class LibraryStoreTest {
         assertEquals(legacy, LibraryStore(directory.root).read())
     }
 
+    @Test fun emptyInstallStaysEmptyAndExistingUserRecordsSurviveReopen() {
+        val store = LibraryStore(directory.root)
+        val empty = store.open()
+        assertTrue(empty.books.isEmpty())
+        assertTrue(empty.welcomeDone)
+        assertTrue(index.exists())
+        val supplied = app.justread.domain.Book(id = "book", title = "我的书", author = "作者")
+        val old = legacy.copy(books = listOf(supplied), appearance = "white").withProfileName("  小茶  ")
+        store.write(old)
+        val restored = LibraryStore(directory.root).open()
+        assertEquals(old, restored)
+        assertEquals("小茶", restored.profileName)
+        assertEquals("white", restored.dayAppearance)
+    }
+
+    @Test fun changesToDayColorPreserveCustomPaperAndLegacyWhitePreference() {
+        val night = legacy.copy(appearance = "dark", lastDayAppearance = "white")
+        assertEquals("white", night.dayAppearance)
+        assertEquals("white", night.localBackup { _, _ -> emptyList() }.appearance)
+        val sage = legacy.copy(settings = legacy.settings.copy(theme = "sage"))
+        assertEquals("sage", sage.withDayAppearance("white").settings.theme)
+        val white = legacy.withDayAppearance("white")
+        assertEquals("white", white.settings.theme)
+        assertEquals("paper", white.withDayAppearance("light").settings.theme)
+        assertSame(white, white.withDayAppearance("dark"))
+    }
+
+    @Test fun nicknameLimitsCountSupplementaryCharactersAndRejectBlanks() {
+        val nickname = "🌿".repeat(20)
+        assertEquals(nickname, legacy.withProfileName(nickname).profileName)
+        for (invalid in listOf("  ", nickname + "书", "一\n二")) {
+            assertThrows(IllegalArgumentException::class.java) { legacy.withProfileName(invalid) }
+        }
+    }
+
     @Test fun damagedIndexIsNeverReplacedByAnEmptyLibrary() {
         index.writeText("{broken")
         assertTrue(runCatching { LibraryStore(directory.root).read() }.isFailure)

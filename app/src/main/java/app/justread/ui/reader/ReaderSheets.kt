@@ -1,7 +1,6 @@
 package app.justread.ui.reader
 
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -125,7 +124,6 @@ internal fun ReaderSheets(
     onSheet: (ReaderSheet?) -> Unit,
     model: LibraryViewModel,
     file: LibraryFile,
-    catalog: List<Book>,
     archive: List<Book>,
     book: Book,
     settings: ReaderSettings,
@@ -191,7 +189,7 @@ internal fun ReaderSheets(
             )
         }
         ReaderSheet.Typography -> TypographySheet(model, settings, tones, onClose)
-        ReaderSheet.Source -> SourceSheet(model, file, catalog, archive, book, tones, chapterTitle, sourceName, onSwitched, onOpenVariant, onClose)
+        ReaderSheet.Source -> SourceSheet(model, file, archive, book, tones, chapterTitle, sourceName, onSwitched, onOpenVariant, onClose)
         ReaderSheet.More -> MoreSheet(model, book, chapter, tones, autoSeconds, onAutoSeconds, onClose, onSheet, onHideChrome)
         ReaderSheet.Assistant -> ReadingAssistant(
             model, book, chapter, anchor.paragraph, anchor.offset,
@@ -214,7 +212,7 @@ internal fun ReaderSheets(
             note = "当前正文、书签和阅读位置已保留。",
             primary = "重试" to onRetryRefresh,
             secondary = listOfNotNull(
-                if (book.remote || archive.isNotEmpty()) "换源" to { onSheet(ReaderSheet.Source) } else null,
+                if (book.remote || book.archiveKey != null) "换源" to { onSheet(ReaderSheet.Source) } else null,
                 "返回阅读" to onClose,
             ),
             onDismiss = onClose,
@@ -900,7 +898,6 @@ private fun titleKey(value: String): String = value.replace(titleSeparators, "")
 private fun SourceSheet(
     model: LibraryViewModel,
     file: LibraryFile,
-    catalog: List<Book>,
     archive: List<Book>,
     book: Book,
     tones: ReaderTones,
@@ -926,8 +923,8 @@ private fun SourceSheet(
     val confirm = app.justread.ui.rememberChapterConfirmation()
     val title = remember(book.title) { titleKey(book.title) }
     val author = remember(book.author) { titleKey(book.author) }
-    val variants = remember(file.books, catalog, book.id, title, author) {
-        (file.books.asSequence() + catalog.asSequence()).filter {
+    val variants = remember(file.books, book.id, title, author) {
+        file.books.asSequence().filter {
             it.id != book.id && it.chapters.isNotEmpty() && titleKey(it.title) == title && titleKey(it.author) == author
         }.distinctBy { it.id }.toList()
     }
@@ -964,7 +961,7 @@ private fun SourceSheet(
                     Box(Modifier.fillMaxWidth().height(1.dp).background(tones.line))
                 }
             }
-            if (book.remote || archive.isNotEmpty() || variants.any { it.remote }) {
+            if (book.remote || book.archiveKey != null || variants.any { it.remote }) {
                 SettingTitle("在线换源方式", tones)
                 val options = listOfNotNull("book" to "整本", if (book.remote) "chapter" to "本章" else null, "copy" to "副本")
                 Segment(options, mode, tones) { mode = it }
@@ -1001,7 +998,6 @@ private fun SourceSheet(
                         else -> "未选择书源"
                     }
                     val same = variant.sourceId != null && variant.sourceId == book.sourceId
-                    val inShelf = file.books.any { it.id == variant.id }
                     val switchable = variant.remote && !variant.url.isNullOrBlank() && source?.enabled == true && !same
                     Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -1037,7 +1033,7 @@ private fun SourceSheet(
                             } else if (!same) {
                                 Button(
                                     onClick = {
-                                        if (inShelf) onOpenVariant(variant) else model.addCatalog(variant.id) { added -> onOpenVariant(added) }
+                                        onOpenVariant(variant)
                                     },
                                     enabled = !model.busy,
                                     modifier = Modifier.heightIn(min = 44.dp),
@@ -1049,7 +1045,7 @@ private fun SourceSheet(
                     Box(Modifier.fillMaxWidth().height(1.dp).background(tones.line))
                 }
             }
-            if (!book.remote && archive.isEmpty()) {
+            if (!book.remote && book.archiveKey == null) {
                 Spacer(Modifier.height(16.dp))
                 Text("本地书籍无需换源。需要更新正文时，可以重新导入文件。", color = tones.muted, fontSize = 13.sp, lineHeight = 22.sp)
             } else {

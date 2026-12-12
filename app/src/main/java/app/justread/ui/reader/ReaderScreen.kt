@@ -133,6 +133,7 @@ private val anchorSaver = Saver<Anchor, IntArray>(
 internal data class FailedChapter(val jump: ChapterJump, val reason: String)
 private class LoadedChapter(val id: String, val text: List<String>)
 
+/** 按书库记录和字符锚点打开正文，明暗切换只重绘纸色，归档版本来自本机记录。 */
 @Composable
 fun ReaderScreen(
     model: LibraryViewModel,
@@ -160,7 +161,6 @@ fun ReaderScreen(
         ReaderContent(
             model = model,
             file = snapshot.file,
-            catalog = snapshot.catalog,
             archive = snapshot.catalogVariants[activeId].orEmpty(),
             book = book,
             settings = settings,
@@ -178,7 +178,6 @@ fun ReaderScreen(
 private fun ReaderContent(
     model: LibraryViewModel,
     file: LibraryFile,
-    catalog: List<Book>,
     archive: List<Book>,
     book: Book,
     settings: ReaderSettings,
@@ -753,7 +752,7 @@ private fun ReaderContent(
                     onSource = { sheet = ReaderSheet.Source },
                     onNotes = { sheet = ReaderSheet.Notes },
                     onTypography = { sheet = ReaderSheet.Typography },
-                    sourceEnabled = book.remote || archive.isNotEmpty(),
+                    sourceEnabled = book.remote || book.archiveKey != null,
                 )
             }
         }
@@ -765,7 +764,6 @@ private fun ReaderContent(
         onSheet = { if (it == ReaderSheet.Mark) editMark(anchor.paragraph) else sheet = it },
         model = model,
         file = file,
-        catalog = catalog,
         archive = archive,
         book = book,
         settings = settings,

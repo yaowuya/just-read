@@ -162,9 +162,10 @@ data class ActivityEntry(
     val at: Long,
 )
 
+/** 用户的本机书库。新库直接进入空书架，旧文件保留原书籍与阅读记录。 */
 @Serializable
 data class LibraryFile(
-    val welcomeDone: Boolean = false,
+    val welcomeDone: Boolean = true,
     val shelfGrid: Boolean = true,
     val books: List<Book> = emptyList(),
     val groups: List<ShelfGroup> = emptyList(),
@@ -183,7 +184,8 @@ data class LibraryFile(
     val webDavAutomatic: Boolean = false,
     val marks: List<ReaderMark> = emptyList(),
     val subscriptions: List<SubscriptionDef> = emptyList(),
-    val appearance: String = "light",
+    val appearance: String = "system",
+    val profileName: String = "书友",
     val shelfFilter: String = "all",
     val shelfSort: String = "recent",
     val searchHistory: List<String> = emptyList(),
@@ -192,7 +194,32 @@ data class LibraryFile(
     val sourceSlot: Int? = null,
     val lastDayAppearance: String = "light",
     val changeSource: ChangeSourceSettings = ChangeSourceSettings(),
-)
+    // 仅保存已在本机出现过的旧版归档目录，以便恢复另一版本后仍能切回原文。
+    val archiveEditions: Map<String, List<Book>> = emptyMap(),
+) {
+    /** 旧版可能保存了强制夜晚或跟随系统，此时取上次日间选择。 */
+    val dayAppearance: String get() = when (appearance) {
+        "white", "light" -> appearance
+        else -> if (lastDayAppearance == "white") "white" else "light"
+    }
+
+    internal fun withProfileName(input: String): LibraryFile {
+        val name = input.trim()
+        require(name.codePointCount(0, name.length) in 1..20 && name.none(Char::isISOControl)) { "请填写 1 至 20 个字符的昵称。" }
+        return copy(profileName = name)
+    }
+
+    /** 只有主动切换日间底色时，才让默认纸张一起切换，保留其他自选纸色。 */
+    internal fun withDayAppearance(mode: String): LibraryFile {
+        if (mode !in setOf("light", "white") || dayAppearance == mode) return this
+        val paper = when {
+            mode == "white" && settings.theme == "paper" -> "white"
+            mode == "light" && settings.theme == "white" -> "paper"
+            else -> settings.theme
+        }
+        return copy(appearance = mode, lastDayAppearance = mode, settings = settings.copy(theme = paper))
+    }
+}
 
 @Serializable
 data class SubscriptionDef(

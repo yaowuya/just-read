@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -83,6 +84,7 @@ import java.util.Locale
 private val shelfFilters = listOf("all" to "全部", "reading" to "在读", "unread" to "未读", "finished" to "读完")
 private val shelfSorts = listOf("recent" to "最近阅读", "added" to "加入时间", "title" to "书名", "author" to "作者")
 
+/** 空库提供三个直接入口；已选分组或筛选为空时不误报整个书架为空。 */
 @Composable
 internal fun ShelfTab(
     file: LibraryFile,
@@ -92,7 +94,6 @@ internal fun ShelfTab(
     bottom: Dp,
     wide: Boolean,
     onSearch: () -> Unit,
-    onDiscover: () -> Unit,
     onImport: () -> Unit,
     onDetails: (String) -> Unit,
     onContinue: (Book) -> Unit,
@@ -100,6 +101,9 @@ internal fun ShelfTab(
     val colors = MaterialTheme.colorScheme
     var menu by remember { mutableStateOf(false) }
     var sortMenu by remember { mutableStateOf(false) }
+    // 直接在书架上打开导入弹层，取消时不穿过书源管理页。
+    var importingSources by rememberSaveable { mutableStateOf(false) }
+    if (importingSources) SourceImportSheet(model) { importingSources = false }
     var groupsOpen by remember { mutableStateOf(false) }
     var groupId by rememberSaveable { mutableStateOf<String?>(null) }
     var selected by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
@@ -111,7 +115,7 @@ internal fun ShelfTab(
     var pendingUndo by remember { mutableStateOf<List<String>>(emptyList()) }
     val snack = remember { SnackbarHostState() }
     val height = androidx.compose.ui.platform.LocalWindowInfo.current.containerSize.height
-    val compact = with(androidx.compose.ui.platform.LocalDensity.current) { height.toDp() < 700.dp }
+    val compact = with(androidx.compose.ui.platform.LocalDensity.current) { height.toDp() <= 700.dp }
     val collator = remember { Collator.getInstance(Locale.SIMPLIFIED_CHINESE) }
     val books = remember(file.books) { file.books.filter { it.inShelf } }
     val filter = file.shelfFilter
@@ -155,7 +159,7 @@ internal fun ShelfTab(
         ) {
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Column {
-                    AppHeader(model) {
+                    AppHeader {
                         if (!managing) {
                             IconAction(R.drawable.ic_design_search, "搜书", onSearch)
                             Box {
@@ -177,7 +181,11 @@ internal fun ShelfTab(
                         Column(Modifier.weight(1f)) {
                             Text(if (managing) "已选 ${selected.size} 本" else "书架。", style = MaterialTheme.typography.headlineLarge,
                                 fontSize = if (compact) 32.sp else 36.sp, lineHeight = if (compact) 36.sp else 41.sp)
-                            Text(if (managing) "选择要整理的书籍。" else "先读这几本。", Modifier.padding(top = 5.dp),
+                            Text(when {
+                                managing -> "选择要整理的书籍。"
+                                books.isEmpty() -> "从喜欢的第一本书开始。"
+                                else -> "先读这几本。"
+                            }, Modifier.padding(top = 5.dp),
                                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, letterSpacing = 1.sp)
                         }
                         if (!managing) {
@@ -208,7 +216,7 @@ internal fun ShelfTab(
             if (resume != null && !managing) {
                 item(span = { GridItemSpan(maxLineSpan) }) { ContinueCard(resume, compact, onContinue = { onContinue(resume) }) }
             }
-            item(span = { GridItemSpan(maxLineSpan) }) {
+            if (books.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
                 Row(Modifier.fillMaxWidth().padding(top = if (compact) 0.dp else 6.dp), verticalAlignment = Alignment.CenterVertically) {
                     Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         shelfFilters.forEach { (value, label) ->
@@ -240,16 +248,11 @@ internal fun ShelfTab(
                 }
             }
             if (visible.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
-                Column(Modifier.fillMaxWidth().padding(vertical = 20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    SectionTitle(if (books.isEmpty()) "给书架放上第一本书" else "这里还没有书")
-                    Text(if (books.isEmpty()) "去发现找书，或带上自己的本地书籍。" else "试试其他阅读状态或分组。",
-                        color = colors.onSurfaceVariant)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (books.isEmpty()) {
-                            Button(onClick = onDiscover) { Text("去发现") }
-                            TextButton(onClick = onImport) { Text("导入本地书") }
-                        } else TextButton(onClick = { groupId = null; model.setShelfFilter("all") }) { Text("查看全部") }
-                    }
+                if (books.isEmpty()) EmptyShelf(onSearch, { importingSources = true }, onImport)
+                else Column(Modifier.fillMaxWidth().padding(vertical = 20.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SectionTitle("这里还没有书")
+                    Text("试试其他阅读状态或分组。", color = colors.onSurfaceVariant)
+                    TextButton(onClick = { groupId = null; model.setShelfFilter("all") }) { Text("查看全部") }
                 }
             }
             items(visible, key = { it.id }) { book ->
@@ -345,6 +348,30 @@ internal fun ShelfTab(
             leaveManagement()
         }) { Text("移出", color = colors.error) } },
     )
+}
+
+@Composable
+private fun EmptyShelf(search: () -> Unit, importSources: () -> Unit, importBook: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth().padding(top = 38.dp, bottom = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(Modifier.size(72.dp).background(colors.surfaceVariant, RoundedCornerShape(50)), contentAlignment = Alignment.Center) {
+            DesignIcon(R.drawable.ic_design_book, Modifier.size(32.dp), tint = colors.onSurfaceVariant)
+        }
+        Spacer(Modifier.height(18.dp))
+        Text("书架还是空的", style = MaterialTheme.typography.titleLarge)
+        Text("搜一本想读的书，或导入本地文件。", Modifier.padding(top = 8.dp, bottom = 20.dp),
+            style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+        Button(onClick = search, modifier = Modifier.heightIn(min = 46.dp).width(142.dp)) {
+            DesignIcon(R.drawable.ic_design_search, Modifier.size(18.dp), tint = colors.onPrimary)
+            Spacer(Modifier.width(7.dp))
+            Text("去搜书")
+        }
+        Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = importSources) { Text("导入书源") }
+            TextButton(onClick = importBook) { Text("导入本地书") }
+        }
+    }
 }
 
 @Composable

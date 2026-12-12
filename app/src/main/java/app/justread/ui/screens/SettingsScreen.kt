@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -35,7 +34,7 @@ private val readerThemes = listOf("paper", "white", "light", "sage", "mist", "da
 private val marginChoices = listOf(18f to "窄", 26f to "标准", 34f to "宽")
 private val flowChoices = listOf("paged" to "左右翻页", "scrolling" to "上下滚动")
 private val fontChoices = listOf(true to "宋体 · 书页感", false to "黑体 · 清晰")
-private val appearanceChoices = listOf("light" to "暖白", "white" to "纯白", "dark" to "夜晚", "system" to "跟随系统")
+private val appearanceChoices = listOf("light" to "暖白", "white" to "纯白")
 
 /**
  * Reading typography and habits. Shared by the settings page and the reader's full settings sheet,
@@ -211,7 +210,7 @@ private fun SwitchRow(
     }
 }
 
-/** Appearance, reading typography, shelf groups and text replacement rules. */
+/** 日间外观、排版、书架分组和替换规则设置。系统切换明暗不改变用户选择。 */
 @Composable
 internal fun SettingsPage(
     model: LibraryViewModel,
@@ -230,20 +229,15 @@ internal fun SettingsPage(
     TaskPage(title = "设置", onBack = onBack) {
         PageColumn {
             BusyBar(model.busy)
-            SectionLabel("外观")
+            SectionLabel("日间外观")
             ChipRow(
                 options = appearanceChoices,
-                selected = appearanceChoices.firstOrNull { it.first == file.appearance } ?: appearanceChoices[0],
+                selected = appearanceChoices.first { it.first == file.dayAppearance },
                 label = { it.second },
                 onSelect = { model.setAppearance(it.first) },
             )
             Text(
-                when (file.appearance) {
-                    "white" -> "白色背景，深色文字。下方可以单独选择阅读纸色。"
-                    "dark" -> "夜间使用炭灰背景，白天的阅读纸色会保留。"
-                    "system" -> "跟随系统设置切换白天与夜晚。"
-                    else -> "暖白背景，阅读默认使用暖纸。"
-                },
+                "深色模式跟随系统。切回日间时，恢复这里选择的底色和阅读纸色。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

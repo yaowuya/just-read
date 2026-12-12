@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import app.justread.JustReadApplication
 import app.justread.data.BackupCodec
 import app.justread.data.BackupPayload
+import app.justread.data.SearchPage
 import app.justread.data.SearchProgress
 import app.justread.domain.Book
 import app.justread.domain.BookSource
@@ -71,7 +72,10 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var searchPage by androidx.compose.runtime.mutableIntStateOf(1)
         private set
-    private var searchScope: Set<String>? = null
+    private var searchScope: Set<String> = emptySet()
+    private var currentPage: SearchPage? = null
+    var searchPaused by mutableStateOf(false)
+        private set
 
     init {
         retryLibrary()
@@ -394,12 +398,8 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun openArticle(source: app.justread.domain.RssSource, url: String) = repository.loadArticle(source, url)
 
-    fun chooseWelcome(withSamples: Boolean) = work { repository.chooseWelcome(withSamples) }
-
-    fun addCatalog(id: String, onOpen: (Book) -> Unit) = work {
-        val book = repository.addCatalogBook(id)
-        onOpen(book)
-    }
+    /** 昵称仅保存到当前书库，不连接账号服务。 */
+    fun setProfileName(name: String) = work { repository.setProfileName(name) }
 
     fun stageImport(uris: List<Uri>) {
         if (uris.isEmpty()) return
@@ -516,6 +516,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
 
     fun saveNoteDraft(key: String, body: String) = work { repository.saveNoteDraft(key, body) }
 
+    /** 在原有本机归档目录之间切换，保留阅读器中的章节确认流程。 */
     fun switchArchive(bookId: String, variantId: String, confirm: app.justread.data.ConfirmChapter, onDone: (Book) -> Unit) = work {
         prefetchJobs.remove(bookId)?.cancel()
         val book = repository.switchArchive(bookId, variantId, confirm) ?: return@work
@@ -531,6 +532,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     fun updateSettings(settings: ReaderSettings) = work { repository.updateSettings(settings) }
 
     fun setGrid(grid: Boolean) = work { repository.setShelfGrid(grid) }
+    /** 设置日间配色；深色模式由系统配置直接驱动。 */
     fun setAppearance(mode: String) = work { repository.setAppearance(mode) }
     fun setShelfFilter(filter: String) = work { repository.setShelfFilter(filter) }
     fun setShelfSort(sort: String) = work { repository.setShelfSort(sort) }
@@ -607,45 +609,101 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     fun setSourceEnabled(url: String, enabled: Boolean) = work { repository.setSourceEnabled(url, enabled) }
     suspend fun setSourcesEnabled(urls: Set<String>, enabled: Boolean) = repository.setSourcesEnabled(urls, enabled)
 
+    /** 提交新搜索或在同一范围追加一页。显式空集合表示只搜本地，绝不扩大到全部书源。 */
     fun searchSources(keyword: String, scope: Set<String>? = null, append: Boolean = false) {
         val query = keyword.trim().take(160)
         if (query.isEmpty()) return
-        searchJob?.cancel()
-        val page = if (append && activeQuery == query && searchScope == scope) searchPage + 1 else 1
-        val previous = if (page == 1) emptyList() else hits
+        val available = searchableUrls()
+        val targets = scope?.intersect(available) ?: available
+        val nextPage = append && activeQuery == query && searchScope == targets
+        stopWorkers()
+        searchPage = if (nextPage) searchPage + 1 else 1
+        if (!nextPage) {
+            hits = emptyList()
+            viewModelScope.launch {
+                try { repository.rememberSearch(query) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { message = "未能保存搜索记录。" }
+            }
+        }
         activeQuery = query
-        searchScope = scope
-        searchProgress = null
-        hits = previous
+        searchScope = targets
+        val page = SearchPage(targets, hits)
+        currentPage = page
+        dispatchRemaining(page)
+    }
+
+    private fun searchableUrls() = library.value.file.sources.asSequence()
+        .filter { it.enabled && it.searchUrl.isNotBlank() }.map { it.url }.toSet()
+
+    private fun dispatchRemaining(page: SearchPage) {
+        searchPaused = false
+        searchProgress = page.progress
+        val remaining = page.remaining
+        if (remaining.isEmpty()) return
         searchPending = true
         searchJob = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            val owner = coroutineContext[Job]
             try {
-                if (page == 1) repository.rememberSearch(query)
-                val results = app.justread.data.SearchAccumulator(previous)
-                repository.search(query, page, scope) { progress ->
-                    searchProgress = progress
-                    results.add(progress.added, android.os.SystemClock.elapsedRealtime(), progress.done == progress.total)
-                        ?.let { hits = it }
+                repository.search(activeQuery, searchPage, remaining) { url, result ->
+                    // 网络栈可能在停止后才返回。即使关键词相同，旧任务也不能写进新结果。
+                    if (searchJob === owner) {
+                        page.record(url, result, android.os.SystemClock.elapsedRealtime())?.let { hits = it }
+                        searchProgress = page.progress
+                    }
                 }
-                searchPage = page
-                if (hits.isEmpty() && searchProgress?.let { it.failures > 0 } == true) {
-                    message = searchProgress?.error ?: "未能连接所选书源。"
-                } else if (page > 1 && hits.size == previous.size) message = "没有更多结果。"
+                if (searchJob === owner && searchPage > 1 && page.completedWithoutNewHits) message = "没有更多结果。"
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                message = failure.message ?: "搜索失败。"
+                if (searchJob === owner) message = failure.message ?: "搜索失败。"
             } finally {
-                if (searchJob === coroutineContext[Job]) searchPending = false
+                if (searchJob === owner) {
+                    page.flush()?.let { hits = it }
+                    searchPending = false
+                    searchJob = null
+                }
             }
         }
         searchJob?.start()
     }
 
-    fun cancelSearch() {
-        searchJob?.cancel()
+    private fun stopWorkers() {
+        val previous = searchJob
+        searchJob = null
         searchPending = false
+        previous?.cancel()
     }
+
+    /** 暂停保留进度和已完成来源，包括没有命中的来源。 */
+    fun pauseSearch() {
+        if (!searchPending) return
+        stopWorkers()
+        currentPage?.flush()?.let { hits = it }
+        searchPaused = currentPage?.remaining?.isNotEmpty() == true
+    }
+
+    /** 在原页继续，忽略暂停期间停用或移除的书源。 */
+    fun resumeSearch() {
+        val page = currentPage ?: return
+        if (!searchPaused) return
+        page.restrictTo(searchableUrls())
+        dispatchRemaining(page)
+    }
+
+    /** 离开或清空时放弃本轮搜索，不允许下次进入恢复过期任务。 */
+    fun cancelSearch() {
+        stopWorkers()
+        currentPage = null
+        activeQuery = ""
+        searchScope = emptySet()
+        searchPaused = false
+        searchProgress = null
+        hits = emptyList()
+    }
+
+    /** 删除一条历史记录，不改动其他关键词。 */
+    fun removeSearchHistory(keyword: String) = work { repository.removeSearchHistory(keyword) }
 
     internal suspend fun previewRemote(hit: SearchHit): Book = repository.preview(hit)
     internal suspend fun addRemote(book: Book): Book = repository.addPreview(book)

@@ -21,6 +21,9 @@ internal class LibraryStore(private val root: File) {
 
     private fun rules(slot: Int) = File(root, "sources-$slot.json")
 
+    /** 只在确实没有索引时创建空书库。旧库损坏时必须让调用方看到错误，不能覆盖。 */
+    fun open(): LibraryFile = read() ?: LibraryFile().also(::write)
+
     fun read(): LibraryFile? {
         // A pre-migration Android AtomicFile may have left a committed backup behind.
         val oldBackup = File(root, "library.json.bak")

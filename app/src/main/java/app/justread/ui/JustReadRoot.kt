@@ -45,13 +45,13 @@ import app.justread.ui.screens.SearchScreen
 import app.justread.ui.screens.SettingsPage
 import app.justread.ui.screens.ShellScreen
 import app.justread.ui.screens.SourcePage
-import app.justread.ui.screens.WelcomeScreen
 import app.justread.ui.theme.JustReadTheme
 
+/** 书架与发现共用搜索页；启动只读取当前用户的书库。 */
 @Composable
 fun JustReadRoot(model: LibraryViewModel) {
     val snapshot by model.library.collectAsStateWithLifecycle()
-    JustReadTheme(snapshot.file.appearance) {
+    JustReadTheme(snapshot.file.dayAppearance) {
         val nav = rememberNavController()
         val route by nav.currentBackStackEntryAsState()
         val snackbar = remember { SnackbarHostState() }
@@ -86,16 +86,7 @@ fun JustReadRoot(model: LibraryViewModel) {
                     }
                 } else {
                     var remote by remember { mutableStateOf<SearchHit?>(null) }
-                    val start = remember(nav) { if (snapshot.file.welcomeDone) "shell" else "welcome" }
-                    LaunchedEffect(snapshot.file.welcomeDone, route) {
-                        if (snapshot.file.welcomeDone && route?.destination?.route == "welcome") {
-                            nav.navigate("shell") { popUpTo("welcome") { inclusive = true } }
-                        }
-                    }
-                    NavHost(navController = nav, startDestination = start) {
-                        composable("welcome") {
-                            WelcomeScreen(onEmpty = { model.chooseWelcome(false) }, onSamples = { model.chooseWelcome(true) })
-                        }
+                    NavHost(navController = nav, startDestination = "shell") {
                         composable("shell") {
                             ShellScreen(model,
                                 onImport = { nav.navigate("import") },
@@ -108,14 +99,14 @@ fun JustReadRoot(model: LibraryViewModel) {
                                 onBackup = { nav.navigate("backup") },
                                 onRss = { nav.navigate("rss") },
                                 onSettings = { nav.navigate("settings") },
-                                onSearch = { shelfOnly -> nav.navigate("search/$shelfOnly") },
+                                onSearch = { nav.navigate("search") },
                                 onDetails = nav::details,
                                 onRemote = { remote = it },
                                 onOpenBook = { nav.read(it, it.chapterIndex, it.paragraphIndex, it.characterOffset) },
                             )
                         }
-                        composable("search/{shelfOnly}", arguments = listOf(navArgument("shelfOnly") { type = NavType.BoolType })) { entry ->
-                            SearchScreen(model, entry.arguments?.getBoolean("shelfOnly") == true, onBack = { nav.popBackStack() },
+                        composable("search") {
+                            SearchScreen(model, onBack = { nav.popBackStack() },
                                 onDetails = nav::details, onRemote = { remote = it }, onSources = { nav.navigate("sources") })
                         }
                         composable("detail/{bookId}", arguments = listOf(navArgument("bookId") { type = NavType.StringType })) { entry ->

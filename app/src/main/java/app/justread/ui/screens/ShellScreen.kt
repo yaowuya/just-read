@@ -11,11 +11,11 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -27,16 +27,21 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -49,7 +54,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -61,7 +69,6 @@ import app.justread.domain.BookSource
 import app.justread.domain.LibraryFile
 import app.justread.source.RuleEngine
 import app.justread.source.SearchHit
-import app.justread.ui.BookRow
 import app.justread.ui.DesignIcon
 import app.justread.ui.DesignRow
 import app.justread.ui.IconAction
@@ -69,11 +76,11 @@ import app.justread.ui.LibraryViewModel
 import app.justread.ui.QuietCard
 import app.justread.ui.SectionTitle
 import app.justread.ui.estimatedReadingMinutes
-import app.justread.ui.isNight
 import app.justread.ui.theme.PageGutter
 import app.justread.ui.theme.WideBreakpoint
 import java.net.URLEncoder
 
+/** 承载书架、发现和我的，保留各页状态，书架与发现共用同一个搜书入口。 */
 @Composable
 fun ShellScreen(
     model: LibraryViewModel,
@@ -87,7 +94,7 @@ fun ShellScreen(
     onBackup: () -> Unit,
     onRss: () -> Unit,
     onSettings: () -> Unit,
-    onSearch: (Boolean) -> Unit,
+    onSearch: () -> Unit,
     onDetails: (String) -> Unit,
     onRemote: (SearchHit) -> Unit,
     onOpenBook: (Book) -> Unit,
@@ -113,13 +120,13 @@ fun ShellScreen(
                 tabState.SaveableStateProvider(tab) {
                     when (tab) {
                         0 -> ShelfTab(file, model, managing, { managing = it }, navHeight, wide,
-                            onSearch = { onSearch(true) }, onDiscover = { tab = 1 }, onImport = onImport,
+                            onSearch = onSearch, onImport = onImport,
                             onDetails = onDetails, onContinue = onOpenBook)
-                        1 -> DiscoverTab(file, library.catalog, model, navHeight, onSearch = { onSearch(false) },
-                            onDetails = onDetails, onRemote = onRemote, onSources = onSources, onImportSources = onImportSources,
+                        1 -> DiscoverTab(file, model, navHeight, onSearch = onSearch,
+                            onRemote = onRemote, onSources = onSources, onImportSources = onImportSources,
                             onImport = onImport, onSettings = onSettings, onRss = onRss)
-                        else -> ProfileTab(file, model, navHeight, onImport, onSources, onNotes, onHistory,
-                            onOffline, onAbout, onBackup, onRss, onSettings)
+                        else -> ProfileTab(file, navHeight, model::setProfileName, onSources, onNotes, onHistory,
+                            onOffline, onAbout, onBackup, onSettings)
                     }
                 }
                 if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter))
@@ -149,7 +156,7 @@ private val mainTabs = listOf(
 )
 
 @Composable
-private fun androidx.compose.foundation.layout.RowScope.TabEntries(current: Int, onSelect: (Int) -> Unit) {
+private fun RowScope.TabEntries(current: Int, onSelect: (Int) -> Unit) {
     mainTabs.forEachIndexed { index, tab ->
         TabEntry(tab, current == index, Modifier.weight(1f), onSelect = { onSelect(index) })
     }
@@ -185,14 +192,11 @@ private fun Wordmark(modifier: Modifier = Modifier) {
     }
 }
 
+/** 主页面共用的应用标识与当前页面操作，外观由应用主题统一管理。 */
 @Composable
-internal fun AppHeader(model: LibraryViewModel, content: @Composable () -> Unit) {
-    val dark = isNight()
-    val library by model.library.collectAsStateWithLifecycle()
+internal fun AppHeader(content: @Composable () -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
         Wordmark(Modifier.weight(1f))
-        IconAction(if (dark) R.drawable.ic_design_sun else R.drawable.ic_design_moon,
-            if (dark) "切换浅色" else "切换深色") { model.setAppearance(if (dark) library.file.lastDayAppearance else "dark") }
         content()
     }
 }
@@ -200,11 +204,9 @@ internal fun AppHeader(model: LibraryViewModel, content: @Composable () -> Unit)
 @Composable
 private fun DiscoverTab(
     file: LibraryFile,
-    catalog: List<Book>,
     model: LibraryViewModel,
     bottom: Dp,
     onSearch: () -> Unit,
-    onDetails: (String) -> Unit,
     onRemote: (SearchHit) -> Unit,
     onSources: () -> Unit,
     onImportSources: () -> Unit,
@@ -224,7 +226,7 @@ private fun DiscoverTab(
     }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = PageGutter, end = PageGutter, bottom = bottom),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item { AppHeader(model) { IconAction(R.drawable.ic_design_settings, "设置", onSettings) } }
+        item { AppHeader { IconAction(R.drawable.ic_design_settings, "设置", onSettings) } }
         item {
             Text("下一本，待定。", modifier = Modifier.padding(top = 9.dp, bottom = 10.dp), style = MaterialTheme.typography.headlineLarge)
             SearchEntry("搜索书名或作者", onSearch)
@@ -277,11 +279,6 @@ private fun DiscoverTab(
         item {
             DesignRow(R.drawable.ic_design_upload, "带上自己的书", "TXT / EPUB", onImport)
             DesignRow(R.drawable.ic_design_compass, "订阅", "RSS / Atom", onRss)
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            SectionTitle("离线书库", Modifier.padding(top = 14.dp))
-        }
-        items(catalog, key = { "catalog:${it.id}" }) { book ->
-            BookRow(file.books.firstOrNull { it.id == book.id } ?: book) { onDetails(book.id) }
         }
     }
 }
@@ -336,57 +333,155 @@ private fun ExploreSource(source: BookSource, model: LibraryViewModel) {
 @Composable
 private fun ProfileTab(
     file: LibraryFile,
-    model: LibraryViewModel,
     bottom: Dp,
-    onImport: () -> Unit,
+    onSaveName: (String) -> Unit,
     onSources: () -> Unit,
     onNotes: () -> Unit,
     onHistory: () -> Unit,
     onOffline: () -> Unit,
     onAbout: () -> Unit,
     onBackup: () -> Unit,
-    onRss: () -> Unit,
     onSettings: () -> Unit,
 ) {
-    val books = file.books.filter { it.inShelf }
-    val readingMinutes = remember(file.activities) { estimatedReadingMinutes(file.activities) }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = PageGutter, end = PageGutter, bottom = bottom)) {
+    var editingName by rememberSaveable { mutableStateOf(false) }
+    // 让内容从悬浮导航后方自然滚过，页脚始终可以完整滚到导航上方。
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 21.dp, end = 21.dp, bottom = bottom + 12.dp)) {
         item {
-            AppHeader(model) { IconAction(R.drawable.ic_design_settings, "设置", onSettings) }
-            Text("我的。", Modifier.padding(top = 11.dp, bottom = 18.dp), style = MaterialTheme.typography.headlineLarge)
-            QuietCard(Modifier.padding(bottom = 15.dp)) {
-                Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Box(Modifier.size(46.dp).background(MaterialTheme.colorScheme.background, RoundedCornerShape(50)), contentAlignment = Alignment.Center) {
-                            DesignIcon(R.drawable.ic_design_book)
-                        }
-                        Text("书友", style = MaterialTheme.typography.titleLarge)
-                    }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Stat("藏书", books.size.toLong())
-                        Stat("读完", books.count { it.finished }.toLong())
-                        Stat("阅读分钟", readingMinutes)
-                    }
-                }
-            }
-            DesignRow(R.drawable.ic_design_notes, "笔记与书签", "${file.notes.count { !it.isBookmark }} 条摘记 · ${file.notes.count { it.isBookmark }} 个书签", onNotes)
-            DesignRow(R.drawable.ic_design_source, "书源管理", "${file.sources.size} 个书源 · ${file.sources.count { it.enabled }} 个已启用", onSources)
-            DesignRow(R.drawable.ic_design_clock, "阅读记录", "查看阅读进度", onHistory)
-            DesignRow(R.drawable.ic_design_type, "阅读设置", "外观、字号、行距与排版", onSettings)
-            DesignRow(R.drawable.ic_design_download, "离线内容", "查看已保存在本机的正文", onOffline)
-            DesignRow(R.drawable.ic_design_archive, "备份与同步", "导出备份或恢复阅读数据", onBackup)
-            DesignRow(R.drawable.ic_design_upload, "导入本地书", "TXT / EPUB", onImport)
-            DesignRow(R.drawable.ic_design_compass, "订阅", "RSS / Atom", onRss)
-            DesignRow(R.drawable.ic_design_info, "帮助与关于", "手势、导入和数据说明", onAbout)
+            AppHeader { IconAction(R.drawable.ic_design_settings, "设置", onSettings) }
+            Text("我的。", Modifier.padding(top = 16.dp), style = MaterialTheme.typography.headlineLarge)
+            Text("读过的，都留在这里。", Modifier.padding(top = 10.dp, bottom = 20.dp),
+                style = MaterialTheme.typography.bodySmall, letterSpacing = 1.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            ProfileIdentity(file.profileName) { editingName = true }
+            ProfileStats(file)
         }
+        item {
+            val bookmarks = file.notes.count { it.isBookmark }
+            GroupCard {
+                ProfileRow(R.drawable.ic_design_notes, "笔记与书签", "${file.notes.size - bookmarks} 条摘记 · $bookmarks 个书签", onClick = onNotes)
+                ProfileDivider()
+                ProfileRow(R.drawable.ic_design_source, "书源管理", "${file.sources.size} 个书源 · ${file.sources.count { it.enabled }} 个已启用", onClick = onSources)
+                ProfileDivider()
+                ProfileRow(R.drawable.ic_design_clock, "阅读记录", "每一本都有自己的进度", onClick = onHistory)
+            }
+        }
+        item {
+            GroupCard(Modifier.padding(top = 18.dp)) {
+                ProfileRow(R.drawable.ic_design_type, "阅读设置", "字号、行距、翻页与背景", onClick = onSettings)
+                ProfileDivider()
+                ProfileRow(R.drawable.ic_design_download, "离线内容", "查看已收录的正文", onClick = onOffline)
+                ProfileDivider()
+                ProfileRow(R.drawable.ic_design_archive, "备份与同步", "导出数据，或从备份恢复", onClick = onBackup)
+                ProfileDivider()
+                ProfileRow(R.drawable.ic_design_info, "帮助与关于", "手势、导入和数据说明", onClick = onAbout)
+            }
+        }
+        item {
+            Column(Modifier.fillMaxWidth().padding(vertical = 30.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(13.dp)) {
+                val color = MaterialTheme.colorScheme.onSurfaceVariant
+                Text("一页一页，慢慢读。", fontFamily = FontFamily.Serif, fontSize = 17.sp, color = color, textAlign = TextAlign.Center)
+                Text("只看书 · 素雅版", fontFamily = FontFamily.Serif, fontSize = 10.sp, letterSpacing = 2.sp,
+                    style = MaterialTheme.typography.bodySmall, color = color, textAlign = TextAlign.Center)
+            }
+        }
+    }
+    if (editingName) {
+        ProfileNameSheet(file.profileName, onClose = { editingName = false }, onSave = onSaveName)
     }
 }
 
 @Composable
-private fun Stat(label: String, value: Long) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(value.toString(), style = MaterialTheme.typography.headlineMedium)
-        Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+private fun ProfileRow(@DrawableRes icon: Int, title: String, subtitle: String, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick).padding(horizontal = 16.dp, vertical = 15.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(13.dp)) {
+        DesignIcon(icon, Modifier.size(22.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(title, style = MaterialTheme.typography.labelLarge, lineHeight = 21.sp)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, lineHeight = 19.sp, color = colors.onSurfaceVariant)
+        }
+        DesignIcon(R.drawable.ic_design_chevron_right, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun ProfileDivider() {
+    HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant)
+}
+
+@Composable
+private fun ProfileIdentity(name: String, onEdit: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "编辑昵称", onClick = onEdit)
+            .padding(top = 12.dp, bottom = 18.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Box(Modifier.size(57.dp).background(colors.secondaryContainer, CircleShape), contentAlignment = Alignment.Center) {
+            DesignIcon(R.drawable.ic_design_book, Modifier.size(28.dp))
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text(name, style = MaterialTheme.typography.titleLarge, fontSize = 21.sp, lineHeight = 32.sp)
+            Text("与书相处，也与自己相处。", style = MaterialTheme.typography.bodySmall, fontSize = 11.sp,
+                lineHeight = 20.sp, color = colors.onSurfaceVariant)
+        }
+        DesignIcon(R.drawable.ic_design_chevron_right, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun ProfileStats(file: LibraryFile) {
+    val readingMinutes = remember(file.activities) { estimatedReadingMinutes(file.activities) }
+    val border = MaterialTheme.colorScheme.outlineVariant
+    Column(Modifier.padding(top = 7.dp, bottom = 23.dp)) {
+        HorizontalDivider(color = border)
+        Row(Modifier.fillMaxWidth().padding(vertical = 20.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Stat("藏书", file.books.count { it.inShelf }.toLong())
+            Stat("读完", file.books.count { it.finished }.toLong())
+            Stat("阅读分钟", readingMinutes)
+        }
+        HorizontalDivider(color = border)
+    }
+}
+
+@Composable
+private fun RowScope.Stat(label: String, value: Long) {
+    Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}, horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(value.toString(), style = MaterialTheme.typography.headlineMedium, fontSize = 27.sp,
+            fontFamily = FontFamily.Serif, fontWeight = FontWeight.Normal, textAlign = TextAlign.Center)
+        Text(label, style = MaterialTheme.typography.bodySmall, fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ProfileNameSheet(name: String, onClose: () -> Unit, onSave: (String) -> Unit) {
+    var draft by rememberSaveable(name) { mutableStateOf(name) }
+    val trimmed = draft.trim()
+    val sheetState = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    )
+    ModalBottomSheet(onDismissRequest = onClose, sheetState = sheetState, containerColor = MaterialTheme.colorScheme.surface) {
+        SheetFrame(title = "怎么称呼你", onClose = onClose) {
+            OutlinedTextField(
+                value = draft,
+                // 按 Unicode 码点计数，避免把一个扩展汉字算作两个字符。
+                onValueChange = { if (it.codePointCount(0, it.length) <= 20) draft = it },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                label = { Text("昵称") },
+                isError = trimmed.isEmpty(),
+                supportingText = { Text(if (trimmed.isEmpty()) "写一个你喜欢的名字吧。" else "只用于这个阅读空间。") },
+            )
+            Button(
+                onClick = { onSave(trimmed); onClose() },
+                enabled = trimmed.isNotEmpty(),
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("保存") }
+        }
     }
 }

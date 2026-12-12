@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -57,6 +56,7 @@ import app.justread.ui.TaskHeading
 import app.justread.ui.shelfStatus
 import app.justread.ui.theme.PageGutter
 
+/** 展示本机书库里已有的版本。已移出书架的书仍可从记录进入并恢复。 */
 @Composable
 fun BookDetails(
     model: LibraryViewModel,
@@ -66,8 +66,7 @@ fun BookDetails(
 ) {
     val library by model.library.collectAsStateWithLifecycle()
     val file = library.file
-    val stored = file.books.find { it.id == bookId }
-    val book = stored ?: library.catalog.find { it.id == bookId }
+    val book = file.books.find { it.id == bookId }
     var menu by remember { mutableStateOf(false) }
     var section by rememberSaveable { mutableStateOf<String?>(null) }
     var waitingUndo by remember { mutableStateOf(false) }
@@ -78,7 +77,7 @@ fun BookDetails(
             if (book != null) Column {
                 IconAction(R.drawable.ic_design_more, "书籍操作") { menu = true }
                 DropdownMenu(menu, { menu = false }) {
-                    if (stored?.inShelf == true) {
+                    if (book.inShelf) {
                         DropdownMenuItem(text = { Text(if (book.finished) "标为在读" else "标为读完") }, onClick = {
                             model.setFinished(book.id, !book.finished)
                             menu = false
@@ -93,7 +92,7 @@ fun BookDetails(
                         DropdownMenuItem(text = { Text("阅读回顾") }, onClick = { section = "recap"; menu = false })
                         DropdownMenuItem(text = { Text("移出书架") }, onClick = { section = "remove"; menu = false })
                     }
-                    if (book.remote || book.metadataOnly || library.catalogVariants[book.id].orEmpty().isNotEmpty()) {
+                    if (book.remote || book.metadataOnly || book.archiveKey != null) {
                         DropdownMenuItem(text = { Text("换源") }, onClick = { section = "sources"; menu = false })
                     }
                     DropdownMenuItem(text = { Text("来源信息") }, onClick = { section = "provenance"; menu = false })
@@ -104,14 +103,12 @@ fun BookDetails(
             Text("找不到这本书。", Modifier.padding(PageGutter))
             return@Column
         }
-        val inShelf = stored?.inShelf == true
+        val inShelf = book.inShelf
         val cached = book.chapters.count { it.cached }
         val count = book.tocCount.takeIf { it > 0 } ?: book.chapters.size
         val bookRead = { chapter: Int, paragraph: Int, offset: Int ->
-            if (stored != null) {
-                if (!stored.inShelf) model.restoreShelf(listOf(book.id))
-                onRead(book, chapter, paragraph, offset)
-            } else model.addCatalog(book.id) { onRead(it, chapter, paragraph, offset) }
+            if (!book.inShelf) model.restoreShelf(listOf(book.id))
+            onRead(book, chapter, paragraph, offset)
         }
         LaunchedEffect(waitingUndo, inShelf) {
             if (waitingUndo && !inShelf) {
@@ -147,7 +144,7 @@ fun BookDetails(
                     Text("已收录书目和目录，可查看来源或尝试换源。", Modifier.padding(vertical = 9.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 DesignRow(R.drawable.ic_design_list, "目录", book.latestChapter.ifBlank { book.chapters.firstOrNull()?.title.orEmpty() }) { section = "toc" }
-                if (book.remote || book.metadataOnly || library.catalogVariants[book.id].orEmpty().isNotEmpty()) {
+                if (book.remote || book.metadataOnly || book.archiveKey != null) {
                     DesignRow(R.drawable.ic_design_source, "当前书源", book.sourceLabel) { section = "sources" }
                 } else DesignRow(R.drawable.ic_design_file, "本地书籍", book.sourceLabel) { section = "provenance" }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -157,8 +154,7 @@ fun BookDetails(
         SnackbarHost(snackbar)
         Row(Modifier.fillMaxWidth().padding(horizontal = PageGutter, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedButton(onClick = {
-                if (stored != null) model.restoreShelf(listOf(book.id))
-                else model.addCatalog(book.id) { model.message = "已加入书架。" }
+                model.restoreShelf(listOf(book.id))
             }, enabled = !inShelf && !model.busy, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text(if (inShelf) "已在书架" else "加入书架") }
             Button(onClick = {
                 if (book.metadataOnly || book.chapters.isEmpty()) section = "toc"
@@ -196,7 +192,7 @@ fun BookDetails(
                     bookRead(book.chapterIndex, book.paragraphIndex, book.characterOffset)
                 })
             "provenance" -> {
-                val uri = (book.url ?: library.catalog.firstOrNull { it.id == book.id }?.url)?.let(Uri::parse)?.takeIf { it.scheme in setOf("http", "https") && it.host != null }
+                val uri = book.url?.let(Uri::parse)?.takeIf { it.scheme in setOf("http", "https") && it.host != null }
                 AlertDialog(onDismissRequest = { section = null }, title = { Text("来源信息") },
                     text = { Text(book.provenance.ifBlank { book.sourceLabel.ifBlank { "本地书籍" } }) },
                     dismissButton = if (uri != null) ({

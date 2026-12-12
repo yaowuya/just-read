@@ -1,14 +1,12 @@
 package app.justread.data
 
 import android.content.Context
-import android.content.res.AssetManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.util.AtomicFile
 import app.justread.domain.ActivityEntry
 import app.justread.domain.Book
 import app.justread.domain.BookSource
-import app.justread.domain.ChapterMeta
 import app.justread.domain.LibraryFile
 import app.justread.domain.Note
 import app.justread.domain.ReaderMark
@@ -29,13 +27,10 @@ import app.justread.reader.textLength
 import app.justread.reader.localFraction
 import app.justread.text.TextRules
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import app.justread.importing.ImportedBook
 import app.justread.source.SearchHit
 import app.justread.source.SourceHttp
@@ -46,26 +41,22 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.decodeFromJsonElement
 import java.io.File
 import java.io.FileNotFoundException
 import java.security.MessageDigest
 
+/** 目前可见的用户书库，旧归档只从实际恢复过的版本中选择。 */
 data class LibrarySnapshot(
     val loaded: Boolean = false,
     val failure: String? = null,
     val file: LibraryFile = LibraryFile(),
-    val catalog: List<Book> = emptyList(),
-    val catalogVariants: Map<String, List<Book>> = emptyMap(),
-)
+) {
+    val catalogVariants get() = file.archiveEditions
+}
 
-data class SearchProgress(val done: Int, val total: Int, val failures: Int, val added: List<SearchHit>, val error: String? = null)
+/** 一次搜索当前页的来源进度。失败和没有命中的来源都计入已完成。 */
+data class SearchProgress(val done: Int, val total: Int, val failures: Int, val error: String? = null)
 
 class LibraryRepository(
     context: Context,
@@ -73,11 +64,9 @@ class LibraryRepository(
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
     private val root = File(context.filesDir, "library").apply { mkdirs() }
-    private val assets: AssetManager = context.assets
     private val connectivity: ConnectivityManager? = context.getSystemService(ConnectivityManager::class.java)
     private val mutex = Mutex()
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = false }
-    private val catalogBodies = linkedMapOf<String, Map<String, List<String>>>()
     private val queries = SourceQueries(http)
     private val store = LibraryStore(root)
     private val chapterLoads = Array(64) { Mutex() }
@@ -89,58 +78,27 @@ class LibraryRepository(
         _state.value = _state.value.copy(loaded = false, failure = reason)
     }
 
+    /** 启动只读取用户书库。无索引才创建空库，解析失败不能按首次安装处理。 */
     suspend fun load() = withContext(Dispatchers.IO) {
         mutex.withLock {
             if (_state.value.loaded) return@withLock
-            val stored = try {
-                store.read()?.let { it.copy(settings = it.settings.clamped()) }
+            val saved = try {
+                store.open()
             } catch (_: Exception) {
                 error("无法打开本地书库，原有数据已保留。请检查存储空间后重试。")
             }
-            val legacy = loadCatalog()
-            val archive = ArchiveCatalog.decode(assets.open("books/archive.json").bufferedReader().use { it.readText() })
-            val archiveIds = archive.books.map { it.book.id }.toSet()
-            archive.books.forEach { catalogBodies[it.book.id] = it.paragraphs }
-            archive.alternatives.values.flatten().forEach { catalogBodies[it.book.id] = it.paragraphs }
-            val catalog = archive.books.map { it.book } + legacy.filterNot { it.id in archiveIds }
-            val variants = archive.alternatives.mapValues { it.value.map(ImportedBook::book) }
-            val file = if (stored == null) {
-                val fresh = archive.books.asReversed().fold(LibraryFile(welcomeDone = true)) { library, book ->
-                    insert(library, book.book, book.paragraphs)
-                }
-                store.write(fresh)
-                fresh
-            } else stored.copy(books = stored.books.map { saved ->
-                // Upgrade the complete bundled local sample without disturbing an existing anchor.
-                val original = catalog.firstOrNull { it.id == saved.id && it.localChapterLengths.isNotEmpty() }
-                if (original == null || saved.archiveKey != original.archiveKey || saved.chapters != original.chapters) saved
-                else {
-                    val text = catalogBodies.getValue(saved.id).getValue(saved.chapters[saved.chapterIndex.coerceIn(saved.chapters.indices)].id)
-                    saved.copy(localChapterLengths = original.localChapterLengths,
-                        chapterFraction = text.localFraction(saved.paragraphIndex, saved.characterOffset))
-                }
-            })
-            _state.value = LibrarySnapshot(loaded = true, file = file, catalog = catalog, catalogVariants = variants)
+            val file = saved.copy(welcomeDone = true, settings = saved.settings.clamped(), books = saved.books.map(::upgradeLocalProgress))
+            _state.value = LibrarySnapshot(loaded = true, file = file)
         }
     }
 
-    suspend fun chooseWelcome(withSamples: Boolean) = edit { file ->
-        if (file.welcomeDone) return@edit file
-        val samples = if (withSamples) _state.value.catalog.take(3) else emptyList()
-        var next = file.copy(welcomeDone = true)
-        samples.forEach { book -> next = insert(next, book, catalogBodies[book.id].orEmpty()) }
-        next
-    }
-
-    suspend fun addCatalogBook(id: String): Book = editValue { file ->
-        val saved = file.books.find { it.id == id }
-        if (saved != null) {
-            val restored = saved.copy(inShelf = true)
-            return@editValue file.copy(books = file.books.map { if (it.id == id) restored else it }) to restored
-        }
-        val book = _state.value.catalog.find { it.id == id } ?: error("找不到这本公版书。")
-        val inserted = insert(file, book.copy(inShelf = true), catalogBodies[id].orEmpty())
-        inserted to inserted.books.first { it.id == id }
+    // 早期本地选段没有记录章节长度。只从已持有的原文恢复分母，不再依赖样书资源。
+    private fun upgradeLocalProgress(book: Book): Book {
+        if (book.archiveKey != "local" || book.localChapterLengths.isNotEmpty() || book.chapterIndex !in book.chapters.indices) return book
+        val bodies = book.chapters.map { readParagraphs(book.id, it.id) }
+        if (bodies.any { it.isEmpty() }) return book
+        return book.copy(localChapterLengths = bodies.map { it.textLength() },
+            chapterFraction = bodies[book.chapterIndex].localFraction(book.paragraphIndex, book.characterOffset))
     }
 
     suspend fun addImported(books: List<ImportedBook>): Int = editValue { file ->
@@ -292,16 +250,11 @@ class LibraryRepository(
 
     suspend fun setShelfGrid(grid: Boolean) = edit { it.copy(shelfGrid = grid) }
 
-    suspend fun setAppearance(mode: String) = edit { file ->
-        if (mode !in setOf("light", "white", "dark", "system")) return@edit file
-        val paper = when {
-            mode == "white" && file.lastDayAppearance != "white" && file.settings.theme == "paper" -> "white"
-            mode == "light" && file.lastDayAppearance == "white" && file.settings.theme == "white" -> "paper"
-            else -> file.settings.theme
-        }
-        file.copy(appearance = mode, settings = file.settings.copy(theme = paper),
-            lastDayAppearance = if (mode == "white" || mode == "light") mode else file.lastDayAppearance)
-    }
+    /** 修改日间底色，不覆盖系统当前的深色模式。 */
+    suspend fun setAppearance(mode: String) = edit { it.withDayAppearance(mode) }
+
+    /** 昵称写入本地索引，与书架及其他阅读数据一起持久化。 */
+    suspend fun setProfileName(name: String) = edit { it.withProfileName(name) }
 
     suspend fun setShelfFilter(filter: String) = edit { file ->
         file.copy(shelfFilter = filter.takeIf { it in setOf("all", "reading", "unread", "finished") } ?: "all")
@@ -315,6 +268,9 @@ class LibraryRepository(
         val word = keyword.trim().take(160)
         if (word.isEmpty()) file else file.copy(searchHistory = (listOf(word) + file.searchHistory.filterNot { it == word }).take(12))
     }
+
+    /** 只移除目标词，保留并发新增的历史记录。 */
+    suspend fun removeSearchHistory(keyword: String) = edit { it.copy(searchHistory = it.searchHistory - keyword) }
 
     suspend fun clearSearchHistory() = edit { it.copy(searchHistory = emptyList()) }
 
@@ -414,35 +370,30 @@ class LibraryRepository(
         file.copy(sources = file.sources.map { if (it.url in urls) it.copy(enabled = enabled) else it })
     }
 
-    suspend fun search(
-        keyword: String, page: Int = 1, scope: Set<String>? = null,
-        onProgress: suspend (SearchProgress) -> Unit,
+    /** 只派发本次明确指定的来源；即使结果为空也返回来源地址，便于停下后继续。 */
+    internal suspend fun search(
+        keyword: String, page: Int, scope: Set<String>,
+        onResult: (String, Result<List<SearchHit>>) -> Unit,
     ): Unit = coroutineScope {
-        val query = keyword.trim()
-        val sources = _state.value.file.sources.filter { it.enabled && it.searchUrl.isNotBlank() && (scope == null || it.url in scope) }
-        if (query.isEmpty() || sources.isEmpty()) return@coroutineScope
-        val responses = Channel<Result<List<SearchHit>>>(8)
+        if (keyword.isBlank() || scope.isEmpty()) return@coroutineScope
+        val sources = _state.value.file.sources.filter { it.enabled && it.searchUrl.isNotBlank() && it.url in scope }
+        val responses = Channel<Pair<String, Result<List<SearchHit>>>>(8)
         val queue = java.util.concurrent.atomic.AtomicInteger()
-        var failures = 0
-        onProgress(SearchProgress(0, sources.size, 0, emptyList()))
-        // Six fixed workers regardless of whether the user has ten or a thousand sources.
+        // 不随书源数量创建协程。暂停取消整组工作，已经交付的来源不再派发。
         repeat(minOf(sources.size, 6)) {
             launch {
                 while (true) {
                     val source = sources.getOrNull(queue.getAndIncrement()) ?: break
-                    val result = try { Result.success(queries.search(source, query, page)) }
+                    val result = try { Result.success(queries.search(source, keyword, page)) }
                         catch (cancelled: CancellationException) { throw cancelled }
                         catch (failure: Exception) { Result.failure(failure) }
-                    responses.send(result)
+                    responses.send(source.url to result)
                 }
             }
         }
-
-        repeat(sources.size) { index ->
-            val result = responses.receive()
-            val found = result.getOrDefault(emptyList())
-            if (result.isFailure) failures++
-            onProgress(SearchProgress(index + 1, sources.size, failures, found, result.exceptionOrNull()?.message))
+        repeat(sources.size) {
+            val (url, response) = responses.receive()
+            onResult(url, response)
         }
     }
 
@@ -493,6 +444,7 @@ class LibraryRepository(
     fun exportBackup(password: CharArray?): ByteArray =
         BackupCodec.encode(_state.value.file.localBackup(::readParagraphs), password)
 
+    /** 合并用户提供的本地书库和记录，只有旧版的已知目录及正文可跨归档恢复。 */
     suspend fun restore(payload: BackupPayload, includeSettings: Boolean): Int = editValue { file ->
         payload.validate()
         var next = file
@@ -511,14 +463,15 @@ class LibraryRepository(
             if (prior == null && next.books.any { it.title == book.title && it.author == book.author && it.archiveKey == book.archiveKey }) continue
             val bodies = payload.chapters[book.id].orEmpty().filterValues { it.isNotEmpty() }
             val groupIds = book.groupIds.mapNotNull(mapped::get).distinct()
-            val variants = _state.value.catalogVariants[book.id].orEmpty()
-            if (prior != null && variants.isNotEmpty() && prior.archiveKey != null) {
-                val edition = restoreArchiveEdition(prior, book, bodies, variants, catalogBodies) ?: continue
-                val merged = edition.copy(inShelf = prior.inShelf || book.inShelf, groupIds = (prior.groupIds + groupIds).distinct())
-                // Missing edition files are immutable bundled text, verified above. Keep existing files intact.
+            if (book.id == "dushu_honglou" && book.archiveKey != null) {
+                val edition = restoreArchiveEdition(prior, book, bodies) ?: continue
+                val merged = edition.copy(inShelf = prior?.inShelf == true || book.inShelf,
+                    groupIds = (prior?.groupIds.orEmpty() + groupIds).distinct())
+                // 旧版目录合并时不覆盖设备上已有的正文，也不生成用户从未持有的其他版本。
                 val missing = bodies.filterKeys { readParagraphs(book.id, it).isEmpty() }
                 missing.forEach { (id, lines) -> writeParagraphs(book.id, id, lines) }
-                next = next.copy(books = next.books.map { if (it.id == merged.id) merged else it })
+                if (prior == null) added++
+                next = next.withRestoredArchive(prior, book, merged)
             } else if (prior == null) {
                 val ready = book.copy(groupIds = groupIds, chapters = book.chapters.map { chapter ->
                     chapter.copy(cached = chapter.id in bodies, paragraphCount = bodies[chapter.id]?.size ?: 0)
@@ -684,26 +637,23 @@ class LibraryRepository(
         }
     }
 
+    /** 仅切换本机已有的归档目录和正文，保留原来的进度分母与书籍归属。 */
     suspend fun switchArchive(bookId: String, variantId: String, confirm: ConfirmChapter): Book? = withContext(Dispatchers.IO) {
         val snapshot = _state.value
-        val original = snapshot.file.books.find { it.id == bookId } ?: snapshot.catalog.find { it.id == bookId }
-            ?: error("找不到这本书。")
+        val original = snapshot.file.books.find { it.id == bookId } ?: error("找不到这本书。")
         val edition = snapshot.catalogVariants[bookId]?.find { it.id == variantId } ?: error("找不到这个归档来源。")
-        if (edition.metadataOnly) error("这个来源只收录了目录。")
         val index = chooseChapter(original, edition, confirm) ?: return@withContext null
-        val body = catalogBodies[edition.id].orEmpty()[edition.chapters[index].id].orEmpty()
-        if (body.isEmpty()) error("这个来源未收录对应章节的正文。")
         editValue { file ->
-            val current = file.books.find { it.id == bookId } ?: original
-            check(current.archiveKey == original.archiveKey && current.chapterIndex == original.chapterIndex &&
-                current.chapters == original.chapters) { "阅读章节或来源已改变，请重新换源。" }
-            val mapped = mapPosition(current, body)
-            val updated = edition.copy(id = bookId, tocCount = current.tocCount.takeIf { it > 0 } ?: current.chapters.size,
+            val current = file.books.find { it.id == bookId }
+            check(current == original && edition in file.archiveEditions[bookId].orEmpty()) { "阅读章节或来源已改变，请重新换源。" }
+            val body = readParagraphs(bookId, edition.chapters[index].id)
+            check(body.isNotEmpty()) { "这个来源未收录对应章节的正文。" }
+            val mapped = mapPosition(original, body)
+            val updated = edition.copy(id = bookId, tocCount = original.tocCount, addedAt = original.addedAt,
                 chapterIndex = index, paragraphIndex = mapped.first, characterOffset = mapped.second,
-                chapterFraction = paragraphFraction(body, mapped.first, mapped.second), lastOpenedAt = current.lastOpenedAt,
-                pinned = current.pinned, groupIds = current.groupIds, finished = current.finished, inShelf = true)
-            val next = insert(file, updated, catalogBodies[edition.id].orEmpty())
-            next to next.books.first { it.id == bookId }
+                chapterFraction = paragraphFraction(body, mapped.first, mapped.second), lastOpenedAt = original.lastOpenedAt,
+                pinned = original.pinned, groupIds = original.groupIds, finished = original.finished, inShelf = true)
+            file.copy(books = file.books.map { if (it.id == bookId) updated else it }) to updated
         }
     }
 
@@ -986,47 +936,6 @@ class LibraryRepository(
         }
     }
 
-    private fun loadCatalog(): List<Book> {
-        val text = assets.open("books/catalog.json").bufferedReader().use { it.readText() }
-        val items = json.decodeFromString<List<CatalogDto>>(text)
-        return items.map { dto ->
-            val chapters = if (!dto.contentAsset.isNullOrBlank()) {
-                val path = dto.contentAsset.removePrefix("assets/")
-                parseChapters(assets.open(path).bufferedReader().use { it.readText() })
-            } else {
-                dto.chapters
-            }
-            val normalized = chapters.mapIndexed { index, chapter ->
-                chapter.copy(id = chapter.id.ifBlank { "${dto.id}-$index" })
-            }
-            catalogBodies[dto.id] = normalized.associate { it.id to it.paragraphs }
-            Book(
-                id = dto.id,
-                title = dto.title,
-                author = dto.author,
-                description = dto.description,
-                category = dto.category,
-                coverStyle = dto.coverStyle,
-                sourceLabel = dto.sourceLabel,
-                addedAt = runCatching { java.time.Instant.parse(dto.addedAt).toEpochMilli() }.getOrDefault(0L),
-                isExcerpt = dto.isExcerpt,
-                provenance = dto.provenance,
-                chapters = normalized.map {
-                    ChapterMeta(id = it.id, title = it.title, paragraphCount = it.paragraphs.size, cached = true)
-                },
-            )
-        }
-    }
-
-    private fun parseChapters(text: String): List<CatalogChapterDto> {
-        val element = json.parseToJsonElement(text)
-        if (element is JsonArray) {
-            return json.decodeFromJsonElement<List<CatalogChapterDto>>(element)
-        }
-        val chapters = (element as? JsonObject)?.get("chapters") ?: return emptyList()
-        return json.decodeFromJsonElement(chapters)
-    }
-
     private fun writeParagraphs(bookId: String, chapterId: String, paragraphs: List<String>) {
         val file = chapterFile(bookId, chapterId)
         file.parentFile?.mkdirs()
@@ -1058,26 +967,3 @@ class LibraryRepository(
         return "$prefix-${clock()}-$sequence"
     }
 }
-
-@Serializable
-private data class CatalogDto(
-    val id: String,
-    val title: String,
-    val author: String = "佚名",
-    val description: String = "",
-    val category: String = "文学",
-    val coverStyle: Int = 0,
-    val sourceLabel: String = "本地公版",
-    val isExcerpt: Boolean = true,
-    val provenance: String = "",
-    val addedAt: String = "",
-    val contentAsset: String? = null,
-    val chapters: List<CatalogChapterDto> = emptyList(),
-)
-
-@Serializable
-private data class CatalogChapterDto(
-    val id: String = "",
-    val title: String = "正文",
-    val paragraphs: List<String> = emptyList(),
-)

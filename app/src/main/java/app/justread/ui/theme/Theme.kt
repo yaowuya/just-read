@@ -95,17 +95,14 @@ private val AppType = Typography(
     labelMedium = TextStyle(fontSize = 12.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium),
 )
 
+/** 系统决定明暗，用户只选择日间底色；切换系统模式不改写阅读纸色或外观偏好。 */
 @Composable
-fun JustReadTheme(appearance: String = "system", content: @Composable () -> Unit) {
-    val night = when (appearance) {
-        "dark" -> true
-        "light", "white" -> false
-        else -> isSystemInDarkTheme()
-    }
+fun JustReadTheme(dayAppearance: String = "light", content: @Composable () -> Unit) {
+    val night = isSystemInDarkTheme()
     CompositionLocalProvider(LocalNightAppearance provides night) {
         val colors = when {
             night -> DarkColors
-            appearance == "white" -> WhiteColors
+            dayAppearance == "white" -> WhiteColors
             else -> LightColors
         }
         MaterialTheme(colorScheme = colors, typography = AppType, content = content)

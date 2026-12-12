@@ -54,7 +54,7 @@ internal fun AboutReading(onBack: () -> Unit) {
             }
             item {
                 SectionTitle("书源与内容")
-                Text("内置书籍包含公版节选和书目归档。可在发现中导入自己的书源，或使用 TXT / EPUB 本地文件。", Modifier.padding(top = 6.dp))
+                Text("首次安装时书架为空。在「发现」导入自己的书源后搜书，或直接导入 TXT / EPUB 文件。", Modifier.padding(top = 6.dp))
             }
             item {
                 SectionTitle("阅读数据")

@@ -1,6 +1,6 @@
 # 只看书 · Android 移植与架构
 
-功能参照本地 Flutter 版 Read Pilot；视觉、默认书目与操作路径参照[方案 B](design-comparison.md)。原型用于对照设计，运行时使用原生 Compose、Android 文本布局和文件选择器。APK 不需要 Flutter 运行时，也不携带用户导入的书源规则。
+功能和搜索界面参照本地 Flutter 版 Read Pilot；书架、阅读和「我的」参照[方案 B](design-comparison.md)。0.2.2 起新安装使用空书库，深色模式跟随 Android，暖白和纯白是日间偏好。原型用于对照设计，运行时使用原生 Compose、Android 文本布局和文件选择器。APK 不需要 Flutter 运行时，也不携带用户导入的书源规则。
 
 ## 谁负责什么
 
@@ -10,7 +10,7 @@
 | [LibraryViewModel](../../app/src/main/java/app/justread/ui/LibraryViewModel.kt) | 组织搜索、联机读取、导入预览、进度更新和明确的备份状态；恢复结果不再依赖全局忙碌标记。 |
 | [LibraryRepository](../../app/src/main/java/app/justread/data/LibraryRepository.kt) 与 [LibraryStore](../../app/src/main/java/app/justread/data/LibraryStore.kt) | 仓库串行化写入，持久化成功后再发布 StateFlow。书架、设置、笔记和位置在小索引中，书源在两代独立文件中轮换，正文按章存放。读取旧版单文件后迁移；索引损坏不会被当成新用户覆盖。 |
 | [reader](../../app/src/main/java/app/justread/reader) 与 [ui/reader](../../app/src/main/java/app/justread/ui/reader) | StaticLayout 同时负责测量和绘制。首行缩进通过独立边距传入，选区偏移直接对应正文。位置由章节、段落和 UTF-16 字符偏移确定，换字号或屏幕尺寸后重新计算页码。章节加载成功后才切换正文与位置。 |
-| [EditionMatch](../../app/src/main/java/app/justread/data/EditionMatch.kt) 与 [LocalBackup](../../app/src/main/java/app/justread/data/LocalBackup.kt) | 优先匹配唯一的规范化章名；只有序号、重名或书目信息不一致时需确认。换归档保留原目录分母，旧笔记仍指向原文。跨版本恢复以随包正文校验，不把相同序号等同于相同内容。 |
+| [EditionMatch](../../app/src/main/java/app/justread/data/EditionMatch.kt) 与 [LocalBackup](../../app/src/main/java/app/justread/data/LocalBackup.kt) | 优先匹配唯一的规范化章名；只有序号、重名或书目信息不一致时需确认。换归档保留原目录分母，旧笔记仍指向原文。旧版跨归档恢复按目录和原文字段的 SHA-256 核验，只在确实有两个本机版本时提供离线切换。完整的历史书目和正文只作为测试样本。 |
 | [SourceQueries](../../app/src/main/java/app/justread/data/SourceQueries.kt)、[SearchAccumulator](../../app/src/main/java/app/justread/data/SearchAccumulator.kt) 与 [source](../../app/src/main/java/app/justread/source) | 网络请求、规则解析与搜索展示分开。搜索最多 6 个并发任务，按来源和书址增量去重，首批立即展示，密集结果最多每 150 ms 发布一次，结束时刷新尾批。定时校验按批次轮换，每批至多 16 个。手动校验按用户确认的选择范围执行。两种校验最多各用 4 个工作协程，同一时间只跑一个批次。 |
 | [importing](../../app/src/main/java/app/justread/importing)、[BackupCodec](../../app/src/main/java/app/justread/data/BackupCodec.kt) 与 [ReadPilotBackup](../../app/src/main/java/app/justread/data/ReadPilotBackup.kt) | 限制文档和解压大小，拒绝 DRM。解密、格式检查和引用校验先于恢复确认。原生密码备份使用 PBKDF2-HMAC-SHA256（210,000 次）和 AES-256-GCM，每次生成随机盐和 IV。 |
 | [rss](../../app/src/main/java/app/justread/rss) | RSS、Atom、JSON 定义预览与选择。类型 3 在手动获取时识别，不自动轮询；订阅翻页有同源、页数和条数限制。 |
