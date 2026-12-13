@@ -163,7 +163,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     internal fun fetchSubscription(id: Long, onPrepared: (app.justread.rss.SubscriptionPreview) -> Unit) = launchWork {
         val def = library.value.file.subscriptions.find { it.id == id } ?: error("找不到这条订阅。")
         check(def.type in 0..3 && app.justread.rss.SubscriptionDefinitions.urlKey(def.url) != null) { "订阅定义无效。" }
-        val limit = if (def.type == 0 || def.type == 3) SourceImport.MAX_BYTES else app.justread.rss.SubscriptionPreview.MAX_BYTES
+        val limit = if (def.type == 0 || def.type == 3) SourceImport.SUBSCRIPTION_MAX_BYTES else app.justread.rss.SubscriptionPreview.MAX_BYTES
         val text = repository.fetchText(def.url, limit)
         val preview = withContext(Dispatchers.Default) { app.justread.rss.SubscriptionPreview.parse(def.type, text) }
         if (def !in library.value.file.subscriptions) error("订阅定义已变化，请重试。")
@@ -324,12 +324,14 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     internal val sourceChanges = SourceChangeSession(repository, viewModelScope)
     internal fun saveChangeSettings(value: app.justread.domain.ChangeSourceSettings) = work { repository.setChangeSettings(value) }
 
+    /** 停止旧版预取，再按调用方选择的确认方式交由仓库换源。 */
     internal suspend fun applyChange(
         plan: app.justread.data.SourceChange, picked: app.justread.data.Candidate, mode: String,
         options: app.justread.domain.ChangeSourceSettings, confirm: app.justread.data.ConfirmChapter,
+        compare: app.justread.data.ConfirmChapterComparison? = null,
     ): Book? {
         prefetchJobs.remove(plan.book.id)?.cancel()
-        return repository.applyChange(plan.book, picked, mode, options, confirm)
+        return repository.applyChange(plan.book, picked, mode, options, confirm, compare)
     }
 
     fun switchSource(bookId: String, hit: SearchHit, mode: String, confirm: app.justread.data.ConfirmChapter, onDone: (Book) -> Unit) = work {
@@ -549,27 +551,38 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
 
     fun createGroup(name: String) = work { repository.createGroup(name) }
 
+    /** 书架“新建并选中”需要拿到落盘后的分组 ID；失败把原因交回弹层就地显示。 */
+    fun createGroup(name: String, onResult: (String?, String?) -> Unit) = launchWork {
+        try {
+            onResult(repository.createGroup(name), null)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            onResult(null, failure.message ?: "无法创建分组。")
+        }
+    }
+
     fun renameGroup(id: String, name: String) = work { repository.renameGroup(id, name) }
 
     fun deleteGroup(id: String) = work { repository.deleteGroup(id) }
 
     fun toggleGroup(bookId: String, groupId: String) = work { repository.toggleGroup(bookId, groupId) }
 
-    fun stageSources(text: String) = stageSourceInput { text }
+    fun stageSources(text: String) = stageSourceInput { SourceImport.parse(text) }
 
     fun stageSourceFile(uri: Uri) = stageSourceInput {
-        withContext(Dispatchers.IO) { readUri(uri, SourceImport.MAX_BYTES).toString(Charsets.UTF_8) }
+        val input = getApplication<Application>().contentResolver.openInputStream(uri)
+            ?: error("无法读取书源文件。")
+        input.use { SourceImport.parse(it) }
     }
 
-    fun stageSourceUrl(url: String) = stageSourceInput {
-        repository.fetchText(url.trim(), SourceImport.MAX_BYTES)
-    }
+    fun stageSourceUrl(url: String) = stageSourceInput { repository.fetchSourceDraft(url.trim()) }
 
-    private fun stageSourceInput(read: suspend () -> String) {
+    private fun stageSourceInput(read: suspend () -> app.justread.source.SourceDraft) {
         cancelSources()
         sourceStage = launchWork {
             try {
-                val draft = withContext(Dispatchers.IO) { SourceImport.parse(read()) }
+                val draft = withContext(Dispatchers.IO) { read() }
                 stagedSources = draft.sources
                 skippedSources = draft.skipped
                 skippedReasons = draft.reasons
@@ -808,9 +821,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         return uri.lastPathSegment ?: "未命名.txt"
     }
 
-    private fun work(block: suspend () -> Unit) {
-        launchWork(block)
-    }
+    private fun work(block: suspend () -> Unit): Job = launchWork(block)
 
     private fun launchWork(block: suspend () -> Unit): Job = viewModelScope.launch {
         activeWorks++

@@ -1,6 +1,7 @@
 package app.justread.source
 
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ConnectException
@@ -69,6 +70,115 @@ class SourceHttp(
 
     fun get(url: String, sourceUrl: String, paceMs: Long = 0): String =
         execute(SourceRequest(url), sourceUrl, paceMs).text
+
+    /**
+     * 把响应体直接写入 [target]，供大书源包导入使用。来源、重定向、公网地址、
+     * 总耗时和响应大小仍按同一套规则检查；失败时删除写了一半的文件。
+     */
+    fun download(
+        url: String,
+        sourceUrl: String,
+        target: File,
+        cancelled: () -> Boolean = { Thread.currentThread().isInterrupted },
+    ): Long {
+        val origin = RuleEngine.origin(sourceUrl)
+            ?: throw SourceTransportException(SourceTransportException.Kind.INVALID_URL, "书源地址无效。")
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        var current = url
+        var cancelledByCaller = false
+        try {
+            for (hop in 0..maxRedirects) {
+                checkCancelled(cancelled)
+                if (RuleEngine.origin(current) != origin) {
+                    throw SourceTransportException(SourceTransportException.Kind.ORIGIN_DENIED, "请求离开了书源声明的站点，已拒绝。")
+                }
+                val host = RuleEngine.hostOf(current)
+                    ?: throw SourceTransportException(SourceTransportException.Kind.INVALID_URL, "书源请求地址无效。")
+                if (!allowPrivateAddresses && !NetworkAddressPolicy.isPublicHost(host)) {
+                    throw SourceTransportException(SourceTransportException.Kind.ORIGIN_DENIED, "书源不能访问本机或私有网络地址。")
+                }
+                val opened = open(current, "GET", emptyMap(), null, deadline)
+                try {
+                    if (opened.status in REDIRECT_STATUSES) {
+                        val location = opened.location
+                        if (location.isNullOrBlank() || hop == maxRedirects) {
+                            throw SourceTransportException(SourceTransportException.Kind.REDIRECT, "书源重定向无效或次数过多。")
+                        }
+                        val next = RuleEngine.absUrl(current, location)
+                            ?: throw SourceTransportException(SourceTransportException.Kind.REDIRECT, "重定向地址无效。")
+                        if (current.startsWith("https://", ignoreCase = true) && !next.startsWith("https://", ignoreCase = true)) {
+                            throw SourceTransportException(SourceTransportException.Kind.REDIRECT, "书源重定向不能从 HTTPS 降级到 HTTP。")
+                        }
+                        current = next
+                        continue
+                    }
+                    if (opened.status !in 200..299) {
+                        throw SourceTransportException(
+                            SourceTransportException.Kind.HTTP_STATUS,
+                            "书源返回 HTTP ${opened.status}。",
+                            opened.status,
+                        )
+                    }
+                    return writeBody(opened.connection, target, cancelled, deadline)
+                } finally {
+                    opened.connection.disconnect()
+                }
+            }
+            throw SourceTransportException(SourceTransportException.Kind.REDIRECT, "书源重定向无效或次数过多。")
+        } catch (failure: SourceTransportException) {
+            cancelledByCaller = failure.kind == SourceTransportException.Kind.CANCELLED
+            throw failure
+        } finally {
+            if (cancelledByCaller && Thread.currentThread().isInterrupted) {
+                Thread.currentThread().interrupt()
+            }
+        }
+    }
+
+    private fun writeBody(
+        connection: HttpURLConnection,
+        target: File,
+        cancelled: () -> Boolean,
+        deadline: Long,
+    ): Long {
+        if (connection.contentLengthLong > maxBytes) {
+            throw SourceTransportException(SourceTransportException.Kind.TOO_LARGE, tooLargeMessage())
+        }
+        var total = 0L
+        try {
+            connection.inputStream.use { input ->
+                target.outputStream().buffered().use { output ->
+                    val chunk = ByteArray(64 * 1024)
+                    while (true) {
+                        checkCancelled(cancelled)
+                        if (System.nanoTime() > deadline) {
+                            throw SourceTransportException(SourceTransportException.Kind.TIMEOUT, "书源请求超时。")
+                        }
+                        val read = input.read(chunk)
+                        if (read < 0) break
+                        total += read
+                        if (total > maxBytes) {
+                            throw SourceTransportException(SourceTransportException.Kind.TOO_LARGE, tooLargeMessage())
+                        }
+                        output.write(chunk, 0, read)
+                    }
+                }
+            }
+            return total
+        } catch (failure: SourceTransportException) {
+            target.delete()
+            throw failure
+        } catch (_: SocketTimeoutException) {
+            target.delete()
+            throw SourceTransportException(SourceTransportException.Kind.TIMEOUT, "书源请求超时。")
+        } catch (_: InterruptedIOException) {
+            target.delete()
+            throw SourceTransportException(SourceTransportException.Kind.CANCELLED, "书源请求已取消。")
+        } catch (_: IOException) {
+            target.delete()
+            throw SourceTransportException(SourceTransportException.Kind.NETWORK, "无法写入书源文件。")
+        }
+    }
 
     fun execute(
         request: SourceRequest,

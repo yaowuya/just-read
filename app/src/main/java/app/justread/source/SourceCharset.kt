@@ -1,6 +1,7 @@
 package app.justread.source
 
 import java.nio.ByteBuffer
+import java.nio.CharBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
@@ -55,6 +56,28 @@ object SourceCharset {
         } catch (_: Exception) {
             null
         }
+    }
+
+    /**
+     * 检测本地书源文件的编码：BOM 优先，否则按严格 UTF-8 解码样本，
+     * 失败时回退 GBK，兼容常见中文书源包。
+     */
+    fun detect(bytes: ByteArray): Charset {
+        if (bytes.size >= 2) {
+            val first = bytes[0].toInt() and 0xff
+            val second = bytes[1].toInt() and 0xff
+            if (first == 0xff && second == 0xfe) return Charsets.UTF_16LE
+            if (first == 0xfe && second == 0xff) return Charsets.UTF_16BE
+        }
+        return if (isValidUtf8(bytes)) utf8 else forName("gbk") ?: utf8
+    }
+
+    private fun isValidUtf8(bytes: ByteArray): Boolean {
+        val result = utf8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(bytes), CharBuffer.allocate(bytes.size), false)
+        return !result.isError
     }
 
     /**

@@ -167,6 +167,7 @@ internal fun ReaderSheets(
     onBack: () -> Unit,
     onSwitched: (Book, String) -> Unit,
     onOpenVariant: (Book) -> Unit,
+    onManageSources: () -> Unit,
 ) = ReaderSheetTheme(tones.key) {
     when (sheet) {
         null -> Unit
@@ -203,7 +204,9 @@ internal fun ReaderSheets(
             )
         }
         ReaderSheet.Typography -> TypographySheet(model, settings, tones, onClose)
-        ReaderSheet.Source -> SourceSheet(model, file, archive, book, chapterTitle, sourceName, onSwitched, onOpenVariant, onClose)
+        ReaderSheet.Source -> SourceSheet(
+            model, file, archive, book, chapterTitle, sourceName, onSwitched, onOpenVariant, onManageSources, onClose,
+        )
         ReaderSheet.More -> MoreSheet(model, book, chapter, tones, autoSeconds, onAutoSeconds, onClose, onSheet, onFinish, onHideChrome)
         ReaderSheet.Assistant -> ReadingAssistant(
             model, book, chapter, anchor.paragraph, anchor.offset,
@@ -980,6 +983,7 @@ private fun SourceSheet(
     sourceName: String,
     onSwitched: (Book, String) -> Unit,
     onOpenVariant: (Book) -> Unit,
+    onManageSources: () -> Unit,
     onClose: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -1006,6 +1010,7 @@ private fun SourceSheet(
         onSwitched = { updated, mode -> switched(updated, mode) },
         autoStart = true,
         chapterTitle = chapterTitle,
+        onManageSources = { onClose(); onManageSources() },
         topContent = {
             if (archive.isNotEmpty() || variants.isNotEmpty()) {
                 TextButton(onClick = { showLocal = !showLocal }) {

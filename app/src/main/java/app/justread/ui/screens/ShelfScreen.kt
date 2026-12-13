@@ -66,6 +66,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -99,6 +100,7 @@ import app.justread.domain.ShelfGroup
 import app.justread.ui.BookCover
 import app.justread.ui.DesignIcon
 import app.justread.ui.DesignRow
+import app.justread.ui.DesignToast
 import app.justread.ui.GroupRowContent
 import app.justread.ui.IconAction
 import app.justread.ui.LibraryViewModel
@@ -121,6 +123,7 @@ import app.justread.ui.theme.SheetRadius
 import app.justread.ui.theme.SupportTextStyle
 import app.justread.ui.theme.designColors
 import app.justread.ui.theme.pageGutter
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 private val shelfFilters = listOf("all" to "全部", "reading" to "在读", "unread" to "未读", "finished" to "读完")
@@ -166,6 +169,8 @@ internal fun ShelfTab(
     onHistory: () -> Unit,
     onContinue: (Book) -> Unit,
     onDetails: (Book) -> Unit,
+    onNotesForBook: (Book) -> Unit,
+    onSources: () -> Unit,
 ) {
     val narrow = LocalNarrowLayout.current
     val gutter = pageGutter
@@ -181,7 +186,9 @@ internal fun ShelfTab(
     var moving by remember { mutableStateOf(false) }
     val changeSession = model.sourceChanges
     var pendingUndo by remember { mutableStateOf<List<String>>(emptyList()) }
+    var actionsBookId by rememberSaveable { mutableStateOf<String?>(null) }
     val snack = remember { SnackbarHostState() }
+    val shelfScope = rememberCoroutineScope()
     val books = remember(file.books) { file.books.filter { it.inShelf } }
     val filter = file.shelfFilter
     val activeGroup = remember(groupId, file.groups) { groupId?.let { id -> file.groups.firstOrNull { it.id == id } } }
@@ -225,7 +232,16 @@ internal fun ShelfTab(
     val resume = readable.filter { it.lastOpenedAt != null }.maxByOrNull { it.lastOpenedAt ?: 0L } ?: readable.firstOrNull()
     val gridState = rememberLazyGridState()
     // 根书架、分组和整理态共用同一个网格；切组时回到顶部，避免组头和返回按钮被旧偏移滚出屏幕。
-    LaunchedEffect(groupId, managing) { gridState.scrollToItem(0) }
+    // 记住上次的组和整理态，避免从详情/笔记返回时把恢复的滚动位置再次清零。
+    var lastGroup by rememberSaveable { mutableStateOf(groupId) }
+    var lastManaging by rememberSaveable { mutableStateOf(managing) }
+    LaunchedEffect(groupId, managing) {
+        if (lastGroup != groupId || lastManaging != managing) {
+            gridState.scrollToItem(0)
+            lastGroup = groupId
+            lastManaging = managing
+        }
+    }
     val leaveManagement = { selected = emptyList(); setManaging(false) }
     BackHandler(managing, onBack = leaveManagement)
     BackHandler(activeGroup != null && !managing) { groupId = null }
@@ -237,6 +253,12 @@ internal fun ShelfTab(
             )
             if (result == SnackbarResult.ActionPerformed) model.restoreShelf(removed)
             pendingUndo = emptyList()
+        }
+    }
+    fun showUndo(message: String, undo: () -> Unit) {
+        shelfScope.launch {
+            val result = snack.showSnackbar(message, "撤销", withDismissAction = true, duration = SnackbarDuration.Long)
+            if (result == SnackbarResult.ActionPerformed) undo()
         }
     }
 
@@ -334,16 +356,12 @@ internal fun ShelfTab(
                                 grid = file.shelfGrid,
                                 managing = false,
                                 checked = false,
-                                inGroup = false,
                                 onClick = { onContinue(entry.book) },
                                 onLongClick = {
                                     setManaging(true)
                                     selected = listOf(entry.book.id)
                                 },
-                                onDetails = { onDetails(entry.book) },
-                                onMove = { selected = listOf(entry.book.id); moving = true },
-                                onRemoveFromGroup = {},
-                                onRemove = { selected = listOf(entry.book.id); confirmRemove = true },
+                                onMore = { actionsBookId = entry.book.id },
                             )
                         }
                     }
@@ -355,7 +373,6 @@ internal fun ShelfTab(
                             grid = file.shelfGrid,
                             managing = managing,
                             checked = checked,
-                            inGroup = activeGroup != null,
                             onClick = {
                                 if (managing) selected = if (checked) selected - book.id else selected + book.id
                                 else onContinue(book)
@@ -364,10 +381,7 @@ internal fun ShelfTab(
                                 setManaging(true)
                                 selected = listOf(book.id)
                             },
-                            onDetails = { onDetails(book) },
-                            onMove = { selected = listOf(book.id); moving = true },
-                            onRemoveFromGroup = { model.moveBooks(setOf(book.id), null) },
-                            onRemove = { selected = listOf(book.id); confirmRemove = true },
+                            onMore = { actionsBookId = book.id },
                         )
                     }
                 }
@@ -378,7 +392,14 @@ internal fun ShelfTab(
                 }
             }
             SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).padding(bottom = bottom)) { data ->
-                UndoBar(data.visuals.message, onUndo = data::performAction, onDismiss = data::dismiss)
+                if (data.visuals.actionLabel == null) {
+                    DesignToast(
+                        data.visuals.message, Modifier.padding(horizontal = 16.dp),
+                        onDismiss = data::dismiss,
+                    )
+                } else {
+                    UndoBar(data.visuals.message, onUndo = data::performAction, onDismiss = data::dismiss)
+                }
             }
         }
         if (managing) {
@@ -435,7 +456,63 @@ internal fun ShelfTab(
         val resume = changeSession.request?.takeIf { !managing && it.ids == ids && it.single }
         ChangeSourceSheet(model, ids, onClose = { changing = null; leaveManagement() },
             singleMode = if (resume != null) "book" else null,
-            onSwitched = { _, _ -> changing = null; leaveManagement() })
+            onSwitched = { _, _ -> changing = null; leaveManagement() },
+            onManageSources = { changing = null; onSources() })
+    }
+    val actionBook = actionsBookId?.let { id -> books.firstOrNull { it.id == id } }
+    if (actionBook != null) {
+        val id = actionBook.id
+        ShelfBookActionsSheet(
+            book = actionBook,
+            books = books,
+            groups = file.groups,
+            onDismiss = { actionsBookId = null },
+            onDetails = { actionsBookId = null; onDetails(actionBook) },
+            onNotes = { actionsBookId = null; onNotesForBook(actionBook) },
+            // 仓库写入是异步的；撤销必须等原写入结束，避免在写入发布前读到旧状态而静默失效。
+            onPin = {
+                val wasPinned = actionBook.pinned
+                val change = model.setPinned(listOf(id), !wasPinned)
+                showUndo(if (wasPinned) "已取消置顶" else "已置顶") {
+                    change.invokeOnCompletion { model.setPinned(listOf(id), wasPinned) }
+                }
+                actionsBookId = null
+            },
+            onFinish = {
+                val wasFinished = actionBook.finished
+                val change = model.setFinished(id, !wasFinished)
+                showUndo(if (wasFinished) "已标为未读" else "已标为读完") {
+                    change.invokeOnCompletion { model.setFinished(id, wasFinished) }
+                }
+                actionsBookId = null
+            },
+            onMove = { target ->
+                val old = actionBook.groupIds
+                if (old.size <= 1) {
+                    val change = model.moveBooks(setOf(id), target)
+                    if (target == null) {
+                        showUndo("已移出分组") {
+                            change.invokeOnCompletion { model.moveBooks(setOf(id), old.singleOrNull()) }
+                        }
+                    } else {
+                        val name = file.groups.firstOrNull { it.id == target }?.name ?: "分组"
+                        showUndo("已移动到$name") {
+                            change.invokeOnCompletion { model.moveBooks(setOf(id), old.singleOrNull()) }
+                        }
+                    }
+                } else {
+                    model.moveBooks(setOf(id), target)
+                    shelfScope.launch { snack.showSnackbar("已更新分组") }
+                }
+                actionsBookId = null
+            },
+            onCreateGroup = { name, result -> model.createGroup(name, result) },
+            onRemove = {
+                pendingUndo = listOf(id)
+                model.removeBooks(pendingUndo)
+                actionsBookId = null
+            },
+        )
     }
     if (moving) {
         ShelfMoveDialog(file.groups, selected.size, onClose = { moving = false }) { target ->
@@ -710,13 +787,9 @@ private fun ShelfBookItem(
     grid: Boolean,
     managing: Boolean,
     checked: Boolean,
-    inGroup: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    onDetails: () -> Unit,
-    onMove: () -> Unit,
-    onRemoveFromGroup: () -> Unit,
-    onRemove: () -> Unit,
+    onMore: () -> Unit,
 ) {
     val interaction = when {
         managing -> Modifier.toggleable(checked, role = Role.Checkbox, onValueChange = { onClick() })
@@ -730,7 +803,7 @@ private fun ShelfBookItem(
             Spacer(Modifier.height(9.dp))
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
                 ShelfBookCaption(book, gap = 5.dp, modifier = Modifier.weight(1f))
-                if (!managing) ShelfBookMenu(book, inGroup, onDetails, onMove, onRemoveFromGroup, onRemove)
+                if (!managing) ShelfBookMore(book, onMore)
             }
         }
     } else {
@@ -742,44 +815,25 @@ private fun ShelfBookItem(
             ) {
                 ShelfBookCover(book, grid = false, managing = managing, checked = checked)
                 ShelfBookCaption(book, gap = 5.dp, modifier = Modifier.weight(1f), showAuthor = true)
-                if (!managing) ShelfBookMenu(book, inGroup, onDetails, onMove, onRemoveFromGroup, onRemove)
+                if (!managing) ShelfBookMore(book, onMore)
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         }
     }
 }
 
-/** 单书快捷菜单（参考 read-pilot）：书籍信息、分组到、组内移出和移出书架。 */
+/** 单书 44dp 入口：只打开书籍操作弹层，不触发起书。 */
 @Composable
-private fun ShelfBookMenu(
-    book: Book,
-    inGroup: Boolean,
-    onDetails: () -> Unit,
-    onMove: () -> Unit,
-    onRemoveFromGroup: () -> Unit,
-    onRemove: () -> Unit,
-) {
-    var open by remember(book.id) { mutableStateOf(false) }
-    val colors = MaterialTheme.colorScheme
-    Box {
-        Box(
-            Modifier.size(32.dp).clickable(role = Role.Button) { open = true }
-                .semantics { contentDescription = "${book.title}的更多操作" },
-            contentAlignment = Alignment.Center,
-        ) {
-            DesignIcon(R.drawable.ic_design_more, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
-        }
-        DropdownMenu(open, { open = false }) {
-            DropdownMenuItem(text = { Text("书籍信息") }, onClick = { open = false; onDetails() })
-            DropdownMenuItem(text = { Text("分组到") }, onClick = { open = false; onMove() })
-            if (inGroup) {
-                DropdownMenuItem(text = { Text("移出分组") }, onClick = { open = false; onRemoveFromGroup() })
-            }
-            DropdownMenuItem(
-                text = { Text("移出书架", color = colors.error) },
-                onClick = { open = false; onRemove() },
-            )
-        }
+private fun ShelfBookMore(book: Book, onClick: () -> Unit) {
+    Box(
+        Modifier.size(MinTouchTarget).clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = "${book.title}的更多操作" },
+        contentAlignment = Alignment.Center,
+    ) {
+        DesignIcon(
+            R.drawable.ic_design_more, Modifier.size(20.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

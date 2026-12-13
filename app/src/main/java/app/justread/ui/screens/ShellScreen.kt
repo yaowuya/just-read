@@ -139,6 +139,7 @@ fun ShellScreen(
     onSources: () -> Unit,
     onImportSources: () -> Unit,
     onNotes: () -> Unit,
+    onNotesForBook: (String) -> Unit,
     onHistory: () -> Unit,
     onOffline: () -> Unit,
     onAbout: () -> Unit,
@@ -180,6 +181,8 @@ fun ShellScreen(
                             file, model, managing, { managing = it }, navHeight, wide,
                             onSearch = onSearch, onImport = onImport, onHistory = onHistory,
                             onContinue = onOpenBook, onDetails = { onDetails(it.id) },
+                            onNotesForBook = { onNotesForBook(it.id) },
+                            onSources = onSources,
                         )
                         1 -> DiscoverTab(
                             file, model, navHeight, onSearch = onSearch, onDetails = onDetails, onRemote = onRemote,

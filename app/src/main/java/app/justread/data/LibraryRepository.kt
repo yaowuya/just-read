@@ -32,8 +32,12 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.coroutineScope
 import app.justread.importing.ImportedBook
 import app.justread.source.SearchHit
+import app.justread.source.SourceDraft
 import app.justread.source.SourceHttp
+import app.justread.source.SourceImport
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -75,6 +79,10 @@ internal fun LibraryStore.openWithMigratedAppearance(): LibraryFile {
 
 /** 同时进行的搜索请求数：足够覆盖大量书源，又不按书源数创建协程或连接。 */
 private const val SEARCH_WORKERS = 24
+
+/** 超过原 20 MiB 上限的书源包下载放宽截止时间；普通请求保持短超时。 */
+private const val LARGE_FETCH_BYTES = 20 * 1024 * 1024
+private const val LARGE_FETCH_TIMEOUT_MS = 300_000
 
 class LibraryRepository(
     context: Context,
@@ -314,11 +322,12 @@ class LibraryRepository(
     internal suspend fun moveBooks(ids: Set<String>, target: String?) = edit { it.moveBooks(ids, target) }
     internal suspend fun shiftGroup(id: String, step: Int) = edit { it.shiftGroup(id, step) }
 
-    suspend fun createGroup(name: String) = edit { file ->
+    suspend fun createGroup(name: String): String = editValue { file ->
         val clean = name.trim().replace(Regex("\\s+"), " ")
         if (clean.isEmpty() || clean.length > 24) error("分组名称需要 1 到 24 个字。")
         if (file.groups.size >= 32) error("最多 32 个分组。")
-        file.copy(groups = file.groups + ShelfGroup(nextId("group"), clean, clock()))
+        val group = ShelfGroup(nextId("group"), clean, clock())
+        file.copy(groups = file.groups + group) to group.id
     }
 
     suspend fun renameGroup(id: String, name: String) = edit { file ->
@@ -568,6 +577,8 @@ class LibraryRepository(
         ids: List<String>, selected: Set<String>, options: app.justread.domain.ChangeSourceSettings,
         single: Boolean, keyword: String?, progress: (String) -> Unit,
         onPreview: (SourceChange) -> Unit = {},
+        skip: Set<String> = emptySet(),
+        onSourceDone: (String, Boolean) -> Unit = { _, _ -> },
     ): List<SourceChange> {
         val file = _state.value.file
         val byId = file.books.associateBy { it.id }
@@ -575,12 +586,15 @@ class LibraryRepository(
         val sources = file.sources.filter { it.url in selected && it.enabled }
         return planSourceChanges(books, sources, options,
             search = { source, title -> queries.search(source, title, 1) },
-            load = { source, hit -> queries.catalog(source, hit, clock()) },
+            load = { source, hit -> queries.catalog(source, hit, clock(), allowMetadataOnly = single) },
             single = single, keyword = keyword,
             measure = { current, source, candidate ->
-                val i = matchEdition(current, candidate).index
-                queries.content(source, candidate.chapters[i], candidate.chapters.getOrNull(i + 1)?.url).sumOf { it.length }
-            }, progress = progress, onPreview = onPreview)
+                val index = matchEdition(current, candidate).index
+                val chapter = candidate.chapters[index]
+                if (chapter.canLoadSourceChapter()) {
+                    queries.content(source, chapter, candidate.chapters.getOrNull(index + 1)?.url).sumOf { it.length }
+                } else 0
+            }, progress = progress, onPreview = onPreview, skip = skip, onSourceDone = onSourceDone)
     }
 
     suspend fun switchSource(bookId: String, hit: SearchHit, mode: String, confirm: ConfirmChapter): Book? {
@@ -590,8 +604,10 @@ class LibraryRepository(
         return applyChange(original, Candidate(source, queries.catalog(source, hit, clock())), mode, file.changeSource, confirm)
     }
 
+    /** 校验目标正文并提交换源；低置信时等待用户确认，拒绝或取消均不进入写入阶段。 */
     internal suspend fun applyChange(original: Book, picked: Candidate, mode: String,
         options: app.justread.domain.ChangeSourceSettings, confirm: ConfirmChapter,
+        compare: ConfirmChapterComparison? = null,
     ): Book? = withContext(Dispatchers.IO) {
         val (source, candidate) = picked
         check(mode in setOf("book", "chapter", "copy") && candidate.sourceId == source.url && source.url != original.sourceId)
@@ -605,17 +621,28 @@ class LibraryRepository(
             return book
         }
         checked(_state.value.file)
-        val reset = mode == "book" && !options.migrateReadingProgress
-        val start = if (reset) original.copy(chapterIndex = 0, chapters = emptyList()) else original
-        val index = chooseChapter(start, candidate, confirm) ?: return@withContext null
+        val reset = resetsReadingProgress(mode, options)
+        val start = sourceChangeStart(original, mode, options)
+        val confirmFetched: (suspend (Int, List<String>) -> Boolean)? =
+            if (compare == null) null else { index, body ->
+                val current = checked(_state.value.file)
+                val paragraph = current.chapters.getOrNull(current.chapterIndex)?.let {
+                    readParagraphs(current.id, it.id).getOrNull(current.paragraphIndex)
+                }
+                compare(chapterComparison(current, candidate, index, paragraph, body, reset))
+            }
+        val (index, fetched) = prepareSourceChapter(start, candidate, confirm, compare = confirmFetched) { target, nextUrl ->
+            queries.content(source, target, nextUrl)
+        } ?: return@withContext null
         val target = candidate.chapters[index]
-        val fetched = queries.content(source, target, candidate.chapters.getOrNull(index + 1)?.url)
+        // 对话框不持锁。提交前重新校验书籍和书源，并按最新的本地进度定位。
         mutex.withLock {
             val snapshot = _state.value
             check(snapshot.loaded)
             val file = snapshot.file
             val current = checked(file)
             val mapped = if (reset) 0 to 0 else mapPosition(current, fetched)
+            currentCoroutineContext().ensureActive()
             val next = when (mode) {
                 "chapter" -> {
                     check(current.remote) { "本地书不支持只换一章。" }
@@ -698,8 +725,25 @@ class LibraryRepository(
 
     suspend fun fetchText(url: String, maxBytes: Int = 2 * 1024 * 1024): String = runInterruptible(Dispatchers.IO) {
         if (RuleEngine.origin(url) == null) error("地址必须是 HTTP(S)，不能带账号。")
-        val transport = if (maxBytes <= 2 * 1024 * 1024) http else SourceHttp(timeoutMs = 35_000, maxBytes = maxBytes)
+        val transport = if (maxBytes <= 2 * 1024 * 1024) http else SourceHttp(
+            timeoutMs = if (maxBytes > LARGE_FETCH_BYTES) LARGE_FETCH_TIMEOUT_MS else 35_000,
+            maxBytes = maxBytes,
+        )
         transport.get(url, url)
+    }
+
+    /** 大书源包先落到临时文件，再流式解析，避免下载和解析各留一份完整副本。 */
+    suspend fun fetchSourceDraft(url: String): SourceDraft = runInterruptible(Dispatchers.IO) {
+        val clean = url.trim()
+        if (RuleEngine.origin(clean) == null) error("地址必须是 HTTP(S)，不能带账号。")
+        val file = File.createTempFile("source-import-", ".json", root)
+        try {
+            SourceHttp(timeoutMs = LARGE_FETCH_TIMEOUT_MS, maxBytes = SourceImport.MAX_BYTES)
+                .download(clean, clean, file)
+            SourceImport.parse(file)
+        } finally {
+            file.delete()
+        }
     }
 
     suspend fun updateRuleField(url: String, section: String, field: String, value: String) = edit { file ->

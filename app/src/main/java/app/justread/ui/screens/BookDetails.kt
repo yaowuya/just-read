@@ -63,6 +63,7 @@ fun BookDetails(
     bookId: String,
     onBack: () -> Unit,
     onRead: (Book, Int, Int, Int) -> Unit,
+    onSources: () -> Unit,
 ) {
     val library by model.library.collectAsStateWithLifecycle()
     val file = library.file
@@ -205,7 +206,8 @@ fun BookDetails(
                 section = null
                 bookRead(index, 0, 0)
             })
-            "sources" -> DetailSourcesDialog(book, library.catalogVariants[book.id].orEmpty(), model, onDismiss = { section = null })
+            "sources" -> DetailSourcesDialog(book, library.catalogVariants[book.id].orEmpty(), model, onDismiss = { section = null },
+                onSources = onSources)
             "groups" -> AlertDialog(onDismissRequest = { section = null }, title = { Text("书架分组") }, text = {
                 if (file.groups.isEmpty()) Text("在书架的更多操作中创建分组。") else LazyColumn {
                     items(file.groups, key = { it.id }) { group ->
@@ -286,12 +288,19 @@ internal fun CatalogDialog(book: Book, onDismiss: () -> Unit, onSelect: (Int) ->
 }
 
 @Composable
-private fun DetailSourcesDialog(book: Book, archive: List<Book>, model: LibraryViewModel, onDismiss: () -> Unit) {
+private fun DetailSourcesDialog(
+    book: Book,
+    archive: List<Book>,
+    model: LibraryViewModel,
+    onDismiss: () -> Unit,
+    onSources: () -> Unit,
+) {
     var choosing by remember { mutableStateOf(false) }
     val confirm = app.justread.ui.rememberChapterConfirmation()
     if (choosing) {
         ChangeSourceSheet(model, listOf(book.id), onClose = { choosing = false }, singleMode = "book",
-            onSwitched = { _, _ -> choosing = false; onDismiss() })
+            onSwitched = { _, _ -> choosing = false; onDismiss() },
+            onManageSources = { onDismiss(); onSources() })
         return
     }
     AlertDialog(onDismissRequest = onDismiss, title = { Text("更换书源") }, text = {

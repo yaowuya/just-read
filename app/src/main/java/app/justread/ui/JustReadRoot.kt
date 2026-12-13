@@ -121,6 +121,7 @@ fun JustReadRoot(model: LibraryViewModel) {
                                 onSources = { nav.navigate("sources") },
                                 onImportSources = { nav.navigate("sources/import") },
                                 onNotes = { nav.navigate("notes") },
+                                onNotesForBook = { nav.navigate("notes/${Uri.encode(it)}") },
                                 onHistory = { nav.navigate("history") },
                                 onOffline = { nav.navigate("offline") },
                                 onAbout = { nav.navigate("about") },
@@ -138,7 +139,8 @@ fun JustReadRoot(model: LibraryViewModel) {
                                 onDetails = nav::details, onRemote = { remote = it }, onSources = { nav.navigate("sources") })
                         }
                         composable("detail/{bookId}", arguments = listOf(navArgument("bookId") { type = NavType.StringType })) { entry ->
-                            BookDetails(model, entry.arguments?.getString("bookId").orEmpty(), onBack = { nav.popBackStack() }, onRead = nav::read)
+                            BookDetails(model, entry.arguments?.getString("bookId").orEmpty(), onBack = { nav.popBackStack() }, onRead = nav::read,
+                                onSources = { nav.navigate("sources") })
                         }
                         composable("reader/{bookId}/{chapter}/{paragraph}/{offset}", arguments = listOf(
                             navArgument("bookId") { type = NavType.StringType },
@@ -152,12 +154,21 @@ fun JustReadRoot(model: LibraryViewModel) {
                                 initialParagraph = entry.arguments?.getInt("paragraph") ?: -1,
                                 onBack = { nav.popBackStack() },
                                 initialOffset = entry.arguments?.getInt("offset") ?: 0,
+                                onManageSources = { nav.navigate("sources") },
                             )
                         }
                         composable("import") { ImportScreen(model, onBack = { nav.popBackStack() }) }
                         composable("sources") { SourcePage(model, onBack = { nav.popBackStack() }) }
                         composable("sources/import") { SourcePage(model, onBack = { nav.popBackStack() }, initialImport = true) }
                         composable("notes") { NotesScreen(model, bookId = null, onBack = { nav.popBackStack() }, onOpen = nav::read) }
+                        composable("notes/{bookId}", arguments = listOf(navArgument("bookId") { type = NavType.StringType })) { entry ->
+                            NotesScreen(
+                                model,
+                                bookId = entry.arguments?.getString("bookId"),
+                                onBack = { nav.popBackStack() },
+                                onOpen = nav::read,
+                            )
+                        }
                         composable("history") { HistoryScreen(model, onBack = { nav.popBackStack() }, onOpen = { book, c, p ->
                             nav.read(book, c, p, if (c == book.chapterIndex && p == book.paragraphIndex) book.characterOffset else 0)
                         }) }

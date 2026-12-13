@@ -2,13 +2,20 @@ package app.justread.source
 
 import app.justread.domain.BookSource
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SourceHealthTest {
-    @Test fun sourceImportEnforcesThePickerBudgetBeforeParsing() {
-        val oversized = " ".repeat(20 * 1024 * 1024 + 1)
-        val message = runCatching { SourceImport.parse(oversized) }.exceptionOrNull()?.message
-        assertEquals("书源文件不能超过 20 MiB。", message)
+    @Test fun sourceImportBudgetAllowsHundredMegabytePackages() {
+        assertEquals(100 * 1024 * 1024, SourceImport.MAX_BYTES)
+        assertEquals(20 * 1024 * 1024, SourceImport.SUBSCRIPTION_MAX_BYTES)
+        assertEquals("书源文件不能超过 100 MiB。", SourceImport.tooLargeMessage)
+        assertFalse(SourceImport.exceedsBudget(" ".repeat(100), maxBytes = 100))
+        assertTrue(SourceImport.exceedsBudget(" ".repeat(101), maxBytes = 100))
+        // 中文字符的 UTF-8 字节数大于字符数，二次检查仍要拒绝。
+        assertFalse(SourceImport.exceedsBudget("中".repeat(30), maxBytes = 100))
+        assertTrue(SourceImport.exceedsBudget("中".repeat(40), maxBytes = 100))
     }
 
     @Test fun missingExtractionRuleCannotPassEvenWhenTheSiteHasHtml() {

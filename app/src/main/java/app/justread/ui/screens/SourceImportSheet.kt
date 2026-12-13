@@ -66,6 +66,7 @@ import java.net.URI
 private val importTabs = listOf("url" to "链接", "json" to "JSON 内容", "file" to "文件")
 private val previewFilters = listOf("all" to "全部", "new" to "新增", "duplicate" to "重复", "invalid" to "无效")
 private const val SOURCE_FILE_LIMIT_BYTES = app.justread.source.SourceImport.MAX_BYTES
+private const val SOURCE_FILE_LIMIT_MB = SOURCE_FILE_LIMIT_BYTES / (1024 * 1024)
 private val sourceImportShape = RoundedCornerShape(topStart = SheetRadius, topEnd = SheetRadius)
 
 /** Selection state of a staged source preview. Kept per sheet so it never leaks into another page. */
@@ -162,7 +163,7 @@ internal fun SourceImportSheet(model: LibraryViewModel, onClose: () -> Unit) {
             return@rememberLauncherForActivityResult
         }
         if (size > SOURCE_FILE_LIMIT_BYTES) {
-            error = "文件超过 20 MB，请选择较小的配置文件。"
+            error = "文件超过 $SOURCE_FILE_LIMIT_MB MB，请选择较小的配置文件。"
             return@rememberLauncherForActivityResult
         }
         fileName = name
@@ -276,7 +277,7 @@ internal fun SourceImportSheet(model: LibraryViewModel, onClose: () -> Unit) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(fileName.ifBlank { "选择 JSON 书源文件" }, style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "最大 20 MB。只读取配置，不执行其中的脚本。",
+                            "最大 $SOURCE_FILE_LIMIT_MB MB。只读取配置，不执行其中的脚本。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

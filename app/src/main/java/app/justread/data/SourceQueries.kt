@@ -54,24 +54,27 @@ internal class SourceQueries(private val http: SourceHttp) {
         address to image.bytes
     }
 
-    suspend fun catalog(source: BookSource, hit: SearchHit, now: Long): Book = runInterruptible(Dispatchers.IO) {
+    /** 单书换源可展示已取得的书目或目录。网络请求失败仍交给调用方处理。 */
+    suspend fun catalog(source: BookSource, hit: SearchHit, now: Long, allowMetadataOnly: Boolean = false): Book = runInterruptible(Dispatchers.IO) {
         val response = fetch(source, hit.bookUrl)
         val infoRules = RuleEngine.ruleObject(source.rawJson, "ruleBookInfo")
         val info = RuleEngine.infoFields(response.text, response.finalUrl, infoRules)
         val tocUrl = RuleEngine.tocUrl(response.text, response.finalUrl, infoRules)
         val first = if (RuleEngine.sameLink(tocUrl, response.finalUrl)) response else fetch(source, tocUrl)
-        val chapters = catalogPages(source, first)
-        if (chapters.isEmpty()) error("没有从书源读到目录。")
         val id = "net-${bookKey(source.url, hit.bookUrl)}"
+        val chapters = catalogPages(source, first).mapIndexed { index, chapter ->
+            ChapterMeta("$id-$index", chapter.title, chapter.url, vip = chapter.vip, paid = chapter.paid, volume = chapter.volume)
+        }
+        check(allowMetadataOnly || chapters.isNotEmpty()) { "没有从书源读到目录。" }
+        val metadataOnly = allowMetadataOnly && (chapters.none { it.canLoadSourceChapter() } ||
+            RuleEngine.field(RuleEngine.ruleObject(source.rawJson, "ruleContent"), "content").isBlank())
         Book(id = id, title = info.name.ifBlank { hit.name }, author = info.author.ifBlank { hit.author },
             description = info.intro.ifBlank { hit.intro }, category = info.kind.ifBlank { hit.category.ifBlank { "网络" } },
             coverStyle = hit.name.hashCode().mod(6), sourceLabel = source.name, addedAt = now,
             provenance = "来自你导入的书源 ${source.name}。", sourceId = source.url, url = hit.bookUrl,
             coverUrl = info.coverUrl ?: hit.coverUrl, latestChapter = info.lastChapter.ifBlank { hit.latestChapter },
             wordCount = info.wordCount.ifBlank { hit.wordCount }, updatedAt = info.updateTime,
-            chapters = chapters.mapIndexed { index, chapter ->
-                ChapterMeta("$id-$index", chapter.title, chapter.url, vip = chapter.vip, paid = chapter.paid, volume = chapter.volume)
-            }, tocCount = chapters.size)
+            chapters = chapters, tocCount = chapters.size, metadataOnly = metadataOnly)
     }
 
     private fun catalogPages(source: BookSource, first: SourceResponse): List<RemoteChapter> {

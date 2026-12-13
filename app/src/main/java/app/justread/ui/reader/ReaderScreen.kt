@@ -141,6 +141,7 @@ fun ReaderScreen(
     initialChapter: Int,
     initialParagraph: Int,
     onBack: () -> Unit,
+    onManageSources: () -> Unit,
     initialOffset: Int = 0,
 ) {
     val snapshot by model.library.collectAsStateWithLifecycle()
@@ -170,6 +171,7 @@ fun ReaderScreen(
             initialOffset = initialOffset,
             onBack = onBack,
             onSwitchBook = { next -> switchedId = next },
+            onManageSources = onManageSources,
         )
     }
 }
@@ -187,6 +189,7 @@ private fun ReaderContent(
     initialOffset: Int,
     onBack: () -> Unit,
     onSwitchBook: (String) -> Unit,
+    onManageSources: () -> Unit,
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -821,6 +824,7 @@ private fun ReaderContent(
             reloadToken++
         },
         onOpenVariant = { variant -> if (sheet == ReaderSheet.Source) openBook(variant) },
+        onManageSources = onManageSources,
     )
 }
 
