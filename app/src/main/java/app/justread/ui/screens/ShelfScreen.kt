@@ -81,6 +81,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -163,6 +165,7 @@ internal fun ShelfTab(
     onImport: () -> Unit,
     onHistory: () -> Unit,
     onContinue: (Book) -> Unit,
+    onDetails: (Book) -> Unit,
 ) {
     val narrow = LocalNarrowLayout.current
     val gutter = pageGutter
@@ -331,11 +334,16 @@ internal fun ShelfTab(
                                 grid = file.shelfGrid,
                                 managing = false,
                                 checked = false,
+                                inGroup = false,
                                 onClick = { onContinue(entry.book) },
                                 onLongClick = {
                                     setManaging(true)
                                     selected = listOf(entry.book.id)
                                 },
+                                onDetails = { onDetails(entry.book) },
+                                onMove = { selected = listOf(entry.book.id); moving = true },
+                                onRemoveFromGroup = {},
+                                onRemove = { selected = listOf(entry.book.id); confirmRemove = true },
                             )
                         }
                     }
@@ -347,6 +355,7 @@ internal fun ShelfTab(
                             grid = file.shelfGrid,
                             managing = managing,
                             checked = checked,
+                            inGroup = activeGroup != null,
                             onClick = {
                                 if (managing) selected = if (checked) selected - book.id else selected + book.id
                                 else onContinue(book)
@@ -355,6 +364,10 @@ internal fun ShelfTab(
                                 setManaging(true)
                                 selected = listOf(book.id)
                             },
+                            onDetails = { onDetails(book) },
+                            onMove = { selected = listOf(book.id); moving = true },
+                            onRemoveFromGroup = { model.moveBooks(setOf(book.id), null) },
+                            onRemove = { selected = listOf(book.id); confirmRemove = true },
                         )
                     }
                 }
@@ -697,8 +710,13 @@ private fun ShelfBookItem(
     grid: Boolean,
     managing: Boolean,
     checked: Boolean,
+    inGroup: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    onDetails: () -> Unit,
+    onMove: () -> Unit,
+    onRemoveFromGroup: () -> Unit,
+    onRemove: () -> Unit,
 ) {
     val interaction = when {
         managing -> Modifier.toggleable(checked, role = Role.Checkbox, onValueChange = { onClick() })
@@ -710,7 +728,10 @@ private fun ShelfBookItem(
         Column(Modifier.padding(bottom = shelfGridRowGap).then(interaction)) {
             ShelfBookCover(book, grid = true, managing = managing, checked = checked)
             Spacer(Modifier.height(9.dp))
-            ShelfBookCaption(book, gap = 5.dp)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                ShelfBookCaption(book, gap = 5.dp, modifier = Modifier.weight(1f))
+                if (!managing) ShelfBookMenu(book, inGroup, onDetails, onMove, onRemoveFromGroup, onRemove)
+            }
         }
     } else {
         Column {
@@ -721,8 +742,43 @@ private fun ShelfBookItem(
             ) {
                 ShelfBookCover(book, grid = false, managing = managing, checked = checked)
                 ShelfBookCaption(book, gap = 5.dp, modifier = Modifier.weight(1f), showAuthor = true)
+                if (!managing) ShelfBookMenu(book, inGroup, onDetails, onMove, onRemoveFromGroup, onRemove)
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        }
+    }
+}
+
+/** 单书快捷菜单（参考 read-pilot）：书籍信息、分组到、组内移出和移出书架。 */
+@Composable
+private fun ShelfBookMenu(
+    book: Book,
+    inGroup: Boolean,
+    onDetails: () -> Unit,
+    onMove: () -> Unit,
+    onRemoveFromGroup: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    var open by remember(book.id) { mutableStateOf(false) }
+    val colors = MaterialTheme.colorScheme
+    Box {
+        Box(
+            Modifier.size(32.dp).clickable(role = Role.Button) { open = true }
+                .semantics { contentDescription = "${book.title}的更多操作" },
+            contentAlignment = Alignment.Center,
+        ) {
+            DesignIcon(R.drawable.ic_design_more, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+        }
+        DropdownMenu(open, { open = false }) {
+            DropdownMenuItem(text = { Text("书籍信息") }, onClick = { open = false; onDetails() })
+            DropdownMenuItem(text = { Text("分组到") }, onClick = { open = false; onMove() })
+            if (inGroup) {
+                DropdownMenuItem(text = { Text("移出分组") }, onClick = { open = false; onRemoveFromGroup() })
+            }
+            DropdownMenuItem(
+                text = { Text("移出书架", color = colors.error) },
+                onClick = { open = false; onRemove() },
+            )
         }
     }
 }

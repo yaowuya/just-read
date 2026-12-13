@@ -1,7 +1,6 @@
 package app.justread.ui.screens
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -14,6 +13,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -21,11 +21,12 @@ import app.justread.data.*
 import app.justread.domain.Book
 import app.justread.domain.BookSource
 import app.justread.domain.ChangeSourceSettings
+import app.justread.ui.BookCover
 import app.justread.ui.ChangeRequest
 import app.justread.ui.LibraryViewModel
 import app.justread.ui.PrimaryButton
+import app.justread.ui.TextActionButton
 import app.justread.ui.rememberChapterConfirmation
-import app.justread.ui.theme.BadgeRadius
 import app.justread.ui.theme.SheetRadius
 import app.justread.ui.theme.SourceCardRadius
 import app.justread.ui.theme.bodyGutter
@@ -58,7 +59,7 @@ private fun MigrationFields(settings: ChangeSourceSettings, change: (ChangeSourc
 /**
  * 展示换源选项、查找进度和候选。选定候选后由 ViewModel 校验正文并应用结果。
  * [autoStart] 为真时打开即按全部可用来源查找（阅读页换源，参考 read-pilot）；
- * [topContent] 显示在候选之前，用于放本机版本等附加入口。
+ * [chapterTitle] 是阅读器当前章节标题，用于书头；[topContent] 显示在候选之前，用于放本机版本等附加入口。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -66,6 +67,7 @@ internal fun ChangeSourceSheet(
     model: LibraryViewModel, ids: List<String>, onClose: () -> Unit,
     singleMode: String? = null, onSwitched: (Book, String) -> Unit = { _, _ -> },
     autoStart: Boolean = false,
+    chapterTitle: String? = null,
     topContent: (@Composable () -> Unit)? = null,
 ) {
     val single = singleMode != null
@@ -75,6 +77,10 @@ internal fun ChangeSourceSheet(
     val current = books.firstOrNull()
     val currentSource = remember(file.sources, current?.sourceId) {
         file.sources.firstOrNull { it.url == current?.sourceId }
+    }
+    val readingTitle = remember(chapterTitle, current?.id, current?.chapterIndex) {
+        chapterTitle?.takeIf { it.isNotBlank() }
+            ?: current?.let { it.chapters.getOrNull(it.chapterIndex)?.title }.orEmpty()
     }
     val task = model.sourceChanges
     val input = task.request?.takeIf { it.ids == ids && it.single == single }
@@ -190,6 +196,28 @@ internal fun ChangeSourceSheet(
                 "copy" -> "存为副本"
                 else -> "整本换源"
             }
+            val activeChanges = if (pending) task.partial else preview
+            val activeChange = activeChanges?.firstOrNull { it.book.id == current?.id }
+            val views = remember(activeChange?.candidates, current?.id, current?.chapterIndex) {
+                candidateViews(current, activeChange?.candidates.orEmpty())
+            }
+            val needle = filter.trim()
+            val filteredViews = if (needle.isEmpty()) views else views.filter { view ->
+                view.row.source.name.contains(needle, ignoreCase = true) ||
+                    view.row.book.author.contains(needle, ignoreCase = true) ||
+                    view.chapterTitle.contains(needle, ignoreCase = true) ||
+                    view.row.book.latestChapter.contains(needle, ignoreCase = true)
+            }
+            // 字数相同时保持候选到达顺序；按书源名称排序时不再看字数。
+            val orderedViews = if (byName) filteredViews.sortedBy { it.row.source.name }
+            else filteredViews.sortedByDescending { it.row.words }
+            fun refresh() {
+                val range = input?.sources ?: targets
+                if (range.isEmpty()) return
+                status = ""
+                omitted = emptySet()
+                task.start(ChangeRequest(ids, range, settings, single, keyword.takeIf { single }))
+            }
             when {
                 outcome != null -> {
                     LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -199,41 +227,35 @@ internal fun ChangeSourceSheet(
                         }
                     }
                 }
+                single && (pending || preview != null) -> SingleSourceContent(
+                    model = model,
+                    sources = file.sources,
+                    current = current,
+                    sourceName = currentSource?.name ?: current?.sourceLabel.orEmpty(),
+                    readingTitle = readingTitle,
+                    views = orderedViews,
+                    total = views.size,
+                    pending = pending,
+                    status = task.status,
+                    failures = activeChange?.failures ?: 0,
+                    filter = filter,
+                    onFilter = { filter = it },
+                    modeOptions = modeOptions,
+                    mode = mode,
+                    onMode = { mode = it },
+                    applyLabel = applyLabel,
+                    clearsCache = clearsNetworkCache && current?.remote == true,
+                    byName = byName,
+                    onToggleSort = { byName = !byName },
+                    onRefresh = ::refresh,
+                    onApply = { view ->
+                        current?.let { book -> apply(listOf(SourceChange(book, listOf(view.row)))) }
+                    },
+                    modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                )
                 pending -> {
-                    // 搜索中就把已经找到的候选展示出来，不必等 1000 多个书源全部跑完。
-                    val rows = if (single) {
-                        task.partial.firstOrNull { it.book.id == current?.id }?.candidates.orEmpty()
-                    } else emptyList()
-                    LazyColumn(
-                        Modifier.fillMaxWidth().weight(1f, fill = false),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        item {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                BusyBar(true)
-                                Notice(task.status)
-                            }
-                        }
-                        if (rows.isNotEmpty()) {
-                            item { SectionLabel("候选书源 · ${rows.size}") }
-                            item {
-                                ChipRow(
-                                    modeOptions,
-                                    modeOptions.firstOrNull { it.first == mode } ?: modeOptions.first(),
-                                    { it.second },
-                                    { mode = it.first },
-                                )
-                            }
-                            items(rows, key = { it.source.url }) { row ->
-                                CandidateRow(
-                                    model, row, file.sources.firstOrNull { it.url == row.source.url }?.enabled == true,
-                                    applyLabel, clearsNetworkCache && current?.remote == true,
-                                ) {
-                                    current?.let { book -> apply(listOf(SourceChange(book, listOf(row)))) }
-                                }
-                            }
-                        }
-                    }
+                    BusyBar(true)
+                    Notice(task.status)
                 }
                 preview == null -> {
                     LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -263,65 +285,21 @@ internal fun ChangeSourceSheet(
                     }
                 }
                 else -> {
-                    // 摘要和筛选随候选一起滚动，让窄屏和大字模式仍能访问末尾操作。
+                    // 批量换源：摘要和候选清单共用同一个滚动容器。
                     LazyColumn(
                         Modifier.fillMaxWidth().weight(1f, fill = false),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        if (single && current != null) {
-                            item {
-                                val colors = MaterialTheme.colorScheme
-                                Surface(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(SourceCardRadius),
-                                    color = colors.secondaryContainer,
-                                    border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.22f)),
-                                ) {
-                                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Text(current.title, style = MaterialTheme.typography.titleLarge, maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis)
-                                        if (current.author.isNotBlank()) {
-                                            Text(current.author, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                                        }
-                                        currentSource?.let {
-                                            Text("当前来源 · ${it.name}", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                                        }
-                                    }
-                                }
-                            }
+                        item {
+                            Notice("可迁移 ${preview.count { it.status == ChangeStatus.Matched }} 本 · 未找到 ${preview.count { it.status == ChangeStatus.Missing }} 本 · 跳过 ${preview.count { it.status == ChangeStatus.Skipped }} 本")
                         }
-                        if (single) {
-                            item {
-                                ChipRow(modeOptions, modeOptions.firstOrNull { it.first == mode } ?: modeOptions.first(), { it.second }, { mode = it.first })
-                            }
-                            val rows = preview.firstOrNull()?.candidates.orEmpty()
-                            if (rows.isEmpty()) {
-                                item { Notice("未找到同名书，${preview.sumOf { it.failures }} 个书源请求失败。") }
-                            } else {
-                                item {
-                                    TextButton(onClick = { byName = !byName }) { Text(if (byName) "恢复默认排序" else "按书源名称排序") }
-                                }
-                            }
-                            items(if (byName) rows.sortedBy { it.source.name } else rows, key = { it.source.url }) { row ->
-                                CandidateRow(
-                                    model, row, file.sources.firstOrNull { it.url == row.source.url }?.enabled == true,
-                                    applyLabel, clearsNetworkCache && current?.remote == true,
-                                ) {
-                                    apply(listOf(preview.first().copy(candidates = listOf(row))))
-                                }
-                            }
-                        } else {
-                            item {
-                                Notice("可迁移 ${preview.count { it.status == ChangeStatus.Matched }} 本 · 未找到 ${preview.count { it.status == ChangeStatus.Missing }} 本 · 跳过 ${preview.count { it.status == ChangeStatus.Skipped }} 本")
-                            }
-                            items(preview, key = { it.book.id }) { item ->
-                                val name = item.book.title
-                                val picked = item.candidates.firstOrNull()
-                                if (picked != null) Toggle("$name\n${picked.source.name} · ${picked.book.chapters.size} 章", item.book.id !in omitted) {
-                                    omitted = if (it) omitted - item.book.id else omitted + item.book.id
-                                } else Text(if (item.status == ChangeStatus.Skipped) "$name · 本地书，已跳过" else "$name · 未找到同名书（${item.failures} 个源失败）", Modifier.padding(vertical = 12.dp))
-                                HorizontalDivider()
-                            }
+                        items(preview, key = { it.book.id }) { item ->
+                            val name = item.book.title
+                            val picked = item.candidates.firstOrNull()
+                            if (picked != null) Toggle("$name\n${picked.source.name} · ${picked.book.chapters.size} 章", item.book.id !in omitted) {
+                                omitted = if (it) omitted - item.book.id else omitted + item.book.id
+                            } else Text(if (item.status == ChangeStatus.Skipped) "$name · 本地书，已跳过" else "$name · 未找到同名书（${item.failures} 个源失败）", Modifier.padding(vertical = 12.dp))
+                            HorizontalDivider()
                         }
                     }
                 }
@@ -330,10 +308,135 @@ internal fun ChangeSourceSheet(
     }
 }
 
+/** 候选书源在 UI 侧映射后的目标章节：序号、总章数和标题。 */
+private data class CandidateView(
+    val row: Candidate,
+    val chapterIndex: Int,
+    val chapterCount: Int,
+    val chapterTitle: String,
+)
+
+private fun candidateViews(current: Book?, rows: List<Candidate>): List<CandidateView> = rows.map { row ->
+    val index = if (current != null && row.book.chapters.isNotEmpty()) {
+        matchEdition(current, row.book).index.coerceIn(row.book.chapters.indices)
+    } else 0
+    CandidateView(
+        row = row,
+        chapterIndex = index,
+        chapterCount = row.book.tocCount.takeIf { it > 0 } ?: row.book.chapters.size,
+        chapterTitle = row.book.chapters.getOrNull(index)?.title.orEmpty(),
+    )
+}
+
+@Composable
+private fun ChangeBookHeader(book: Book, sourceName: String, readingTitle: String) {
+    val colors = MaterialTheme.colorScheme
+    val chapter = readingTitle.ifBlank { book.chapters.getOrNull(book.chapterIndex)?.title.orEmpty() }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        BookCover(book, Modifier.width(52.dp), aspectRatio = 52f / 76f)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(book.title, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (book.author.isNotBlank()) {
+                Text("作者：${book.author}", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Text(
+                buildString {
+                    append("读到：第 ${book.chapterIndex + 1} 章")
+                    if (chapter.isNotBlank()) append(" · $chapter")
+                },
+                style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            if (sourceName.isNotBlank()) {
+                Text("当前来源 · $sourceName", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+/** 阅读页换源的候选视图：书头、筛选、失败提示和带目标章节的候选卡片。 */
+@Composable
+private fun SingleSourceContent(
+    model: LibraryViewModel,
+    sources: List<BookSource>,
+    current: Book?,
+    sourceName: String,
+    readingTitle: String,
+    views: List<CandidateView>,
+    total: Int,
+    pending: Boolean,
+    status: String,
+    failures: Int,
+    filter: String,
+    onFilter: (String) -> Unit,
+    modeOptions: List<Pair<String, String>>,
+    mode: String,
+    onMode: (String) -> Unit,
+    applyLabel: String,
+    clearsCache: Boolean,
+    byName: Boolean,
+    onToggleSort: () -> Unit,
+    onRefresh: () -> Unit,
+    onApply: (CandidateView) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (current != null) item { ChangeBookHeader(current, sourceName, readingTitle) }
+        if (pending) item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                BusyBar(true)
+                Notice(status)
+            }
+        }
+        if (pending || views.isNotEmpty() || total > 0) item {
+            OutlinedTextField(
+                filter, { onFilter(it.take(128)) }, Modifier.fillMaxWidth(), singleLine = true,
+                label = { Text("筛选书源或章节") },
+            )
+        }
+        if (failures > 0) item {
+            Text("$failures 个书源暂时不可用，搜索结果可能不完整。",
+                style = MaterialTheme.typography.bodySmall, color = colors.error)
+        }
+        if (views.isNotEmpty()) {
+            item {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    SectionLabel("候选书源 · ${views.size}", Modifier.weight(1f))
+                    TextActionButton(if (byName) "字数降序" else "按名称排序", onToggleSort)
+                }
+            }
+            item {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (views.size == total) "候选 $total · ${views.map { it.row.source.url }.distinct().size} 个书源"
+                        else "匹配 ${views.size} / $total · ${views.map { it.row.source.url }.distinct().size} 个书源",
+                        Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                    )
+                    TextActionButton("刷新", onRefresh, enabled = !pending)
+                }
+            }
+            item {
+                ChipRow(modeOptions, modeOptions.firstOrNull { it.first == mode } ?: modeOptions.first(), { it.second }, { onMode(it.first) })
+            }
+            items(views, key = { it.row.source.url }) { view ->
+                CandidateRow(
+                    model, view, sources.firstOrNull { it.url == view.row.source.url }?.enabled == true,
+                    applyLabel, clearsCache, apply = { onApply(view) },
+                )
+            }
+        } else if (!pending) {
+            item { Notice("未找到同名书。") }
+        }
+    }
+}
+
 @Composable
 private fun CandidateRow(
     model: LibraryViewModel,
-    row: Candidate,
+    view: CandidateView,
     enabled: Boolean,
     applyLabel: String,
     clearsCache: Boolean,
@@ -341,9 +444,16 @@ private fun CandidateRow(
 ) {
     var menu by remember { mutableStateOf(false) }
     var remove by remember { mutableStateOf(false) }
+    val row = view.row
     val source = row.source
     val colors = MaterialTheme.colorScheme
-    val words = if (row.words > 0) "本章 ${row.words} 字" else "字数未知"
+    val latest = row.book.latestChapter.ifBlank { row.book.chapters.lastOrNull()?.title.orEmpty() }
+    val chapterLabel = buildString {
+        append("章节：第 ${view.chapterIndex + 1}")
+        if (view.chapterCount > 0) append("/${view.chapterCount}")
+        append(" 章")
+        if (view.chapterTitle.isNotBlank()) append(" · ${view.chapterTitle}")
+    }
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(SourceCardRadius),
@@ -353,15 +463,20 @@ private fun CandidateRow(
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(source.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (row.book.author.isNotBlank()) {
-                Text(row.book.author, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                Text("作者：${row.book.author}", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             }
+            Text(chapterLabel, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
-                "${row.book.chapters.size} 章 · $words",
-                modifier = Modifier.background(colors.surfaceVariant, RoundedCornerShape(BadgeRadius))
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                if (row.words > 0) "字数：${row.words}" else "字数：未知",
                 style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant,
+                color = colors.onSurface,
+                fontWeight = FontWeight.Medium,
             )
+            if (latest.isNotBlank()) {
+                Text("最新：$latest", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
             HorizontalDivider(color = colors.outlineVariant)
             if (clearsCache && enabled) {
                 Text("成功后将清空原网络书缓存。", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)

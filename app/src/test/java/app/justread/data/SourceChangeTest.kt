@@ -61,6 +61,12 @@ class SourceChangeTest {
         assertEquals(listOf(two, three), seen.last().map { it.source })
     }
 
+    @Test fun candidateChapterUsesTheCurrentChapterTitle() {
+        val choice = matchEdition(old.copy(chapterIndex = 1), candidate(two, 6))
+        assertEquals(2, choice.index)
+        assertEquals("第10章 春日", candidate(two, 6).chapters[choice.index].title)
+    }
+
     @Test fun migrationPreservesUserFieldsAndRemapsOnlyMatchingBookmarks() {
         val to = candidate(two)
         val note = Note("n", old.id, 1, 1, "春天", createdAt = 9, chapterId = "bb", sourceId = old.sourceId,

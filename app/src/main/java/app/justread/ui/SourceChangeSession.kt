@@ -32,11 +32,24 @@ internal class SourceChangeSession(private val repository: LibraryRepository, pr
         private set
     private var job: Job? = null
 
+    // 内存级上次结果：换源面板再次打开时先展示，再静默刷新。进程重启后自然失效。
+    private val remembered = linkedMapOf<String, List<SourceChange>>()
+
+    private fun cacheKey(input: ChangeRequest): String = buildString {
+        append(input.ids.sorted().joinToString(","))
+        append('|').append(input.single)
+        append('|').append(input.keyword.orEmpty())
+        append('|').append(input.sources.sorted().joinToString(","))
+        append('|').append(input.options)
+    }
+
     fun start(input: ChangeRequest) {
         clear()
         request = input
+        val cached = remembered[cacheKey(input)].orEmpty()
+        if (cached.isNotEmpty()) partial = cached
         searching = true
-        status = "正在查找…"
+        status = if (cached.isNotEmpty()) "上次搜索结果 · 正在刷新…" else "正在查找…"
         job = scope.launch {
             try {
                 repository.setChangeSettings(input.options)
@@ -51,12 +64,21 @@ internal class SourceChangeSession(private val repository: LibraryRepository, pr
                 )
                 if (request === input) {
                     preview = result
+                    partial = result
+                    remember(input, result)
                     status = "查找完成"
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) { if (request === input) status = failure.message ?: "查找失败。" }
             finally { if (request === input) searching = false }
         }
+    }
+
+    private fun remember(input: ChangeRequest, result: List<SourceChange>) {
+        val key = cacheKey(input)
+        remembered.remove(key)
+        remembered[key] = result
+        while (remembered.size > 8) remembered.remove(remembered.keys.first())
     }
 
     fun clear() {

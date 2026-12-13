@@ -1005,8 +1005,8 @@ private fun SourceSheet(
         singleMode = "book",
         onSwitched = { updated, mode -> switched(updated, mode) },
         autoStart = true,
+        chapterTitle = chapterTitle,
         topContent = {
-            Text("当前：$sourceName · $chapterTitle", color = colors.onSurfaceVariant, fontSize = 12.sp, lineHeight = 20.sp)
             if (archive.isNotEmpty() || variants.isNotEmpty()) {
                 TextButton(onClick = { showLocal = !showLocal }) {
                     Text(if (showLocal) "收起本机版本" else "本机版本 · ${archive.size + variants.size}")

@@ -40,7 +40,6 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Layers
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -392,7 +391,6 @@ private fun SearchResults(
         if (!exact) merged else merged.filter { matchesSearch(it.first().name, it.first().author, word, true) }
     }
     val saved = remember(shelf) { shelf.filter { it.remote }.associateBy { it.sourceId to it.url } }
-    var versionsKey by rememberSaveable { mutableStateOf<String?>(null) }
     val colors = MaterialTheme.colorScheme
     val pending = !localOnly && model.searchPending
     // 同名书在各来源的命中即换源候选，交给详情页。
@@ -415,9 +413,8 @@ private fun SearchResults(
             val primary = versions.first()
             val inShelf = saved[primary.sourceUrl to primary.bookUrl]
             SearchResultRow(primary, versions.size, index, inShelf) {
-                // 已在书架的书直接进现有详情页；其余进整页远程详情。
-                if (versions.size > 1) versionsKey = primary.bookUrl
-                else if (inShelf != null) onDetails(inShelf.id)
+                // 点搜索结果直接进详情页；同名多源在详情页的换源入口里选择。
+                if (inShelf != null) onDetails(inShelf.id)
                 else onRemote(RemoteBook(primary, versions))
             }
         }
@@ -435,23 +432,6 @@ private fun SearchResults(
             TextActionButton("加载更多", onMore, Modifier.fillMaxWidth(), enabled = !model.busy)
         }
     }
-    val versions = results.find { it.first().bookUrl == versionsKey }
-    if (!versions.isNullOrEmpty()) AlertDialog(
-        onDismissRequest = { versionsKey = null },
-        title = { Text(versions.first().name) },
-        text = {
-            LazyColumn {
-                items(versions, key = { it.sourceUrl + "\n" + it.bookUrl }) { candidate ->
-                    DesignRow(R.drawable.ic_design_source, candidate.sourceName, candidate.latestChapter) {
-                        versionsKey = null
-                        val inShelf = saved[candidate.sourceUrl to candidate.bookUrl]
-                        if (inShelf != null) onDetails(inShelf.id) else onRemote(RemoteBook(candidate, versions))
-                    }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = { versionsKey = null }) { Text("关闭") } },
-    )
 }
 
 @Composable

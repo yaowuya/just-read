@@ -179,7 +179,7 @@ fun ShellScreen(
                         0 -> ShelfTab(
                             file, model, managing, { managing = it }, navHeight, wide,
                             onSearch = onSearch, onImport = onImport, onHistory = onHistory,
-                            onContinue = onOpenBook,
+                            onContinue = onOpenBook, onDetails = { onDetails(it.id) },
                         )
                         1 -> DiscoverTab(
                             file, model, navHeight, onSearch = onSearch, onDetails = onDetails, onRemote = onRemote,
