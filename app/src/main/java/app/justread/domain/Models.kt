@@ -185,6 +185,9 @@ data class LibraryFile(
     val marks: List<ReaderMark> = emptyList(),
     val subscriptions: List<SubscriptionDef> = emptyList(),
     val appearance: String = "system",
+    // 一次性外观迁移已完成。旧索引没有这个标记：首次打开时把旧固定偏好改为跟随系统，保存成功才记完成。
+    // 标记随索引一起落盘，不进入备份；旧索引里的 lastDayAppearance 已无对应字段，读取时按未知键忽略。
+    val appearanceMigrated: Boolean = false,
     val profileName: String = "书友",
     val shelfFilter: String = "all",
     val shelfSort: String = "recent",
@@ -192,15 +195,24 @@ data class LibraryFile(
     val noteDrafts: Map<String, String> = emptyMap(),
     // Set only in the on-disk index. An absent slot identifies a legacy, single-file library.
     val sourceSlot: Int? = null,
-    val lastDayAppearance: String = "light",
     val changeSource: ChangeSourceSettings = ChangeSourceSettings(),
     // 仅保存已在本机出现过的旧版归档目录，以便恢复另一版本后仍能切回原文。
     val archiveEditions: Map<String, List<Book>> = emptyMap(),
 ) {
-    /** 旧版可能保存了强制夜晚或跟随系统，此时取上次日间选择。 */
-    val dayAppearance: String get() = when (appearance) {
-        "white", "light" -> appearance
-        else -> if (lastDayAppearance == "white") "white" else "light"
+    /** 明确选择三项外观之一；阅读纸色在 settings.theme 里单独保存，不随外观改变。 */
+    internal fun withAppearance(mode: String): LibraryFile {
+        require(mode in APPEARANCES) { "外观选项无效。" }
+        // 选择与迁移标记在同一次写入里落盘：漏记标记会让下次启动把明确选择当成旧偏好迁回跟随系统。
+        return copy(appearance = mode, appearanceMigrated = true)
+    }
+
+    /**
+     * 一次性迁移：标记缺失且仍是旧固定偏好时改为跟随系统并记完成，返回需要写盘的书库。
+     * 其余情况返回 null，调用方不写盘：已迁移的明确选择保持原样；未知取值视为无效旧数据，不覆盖、不记标。
+     */
+    internal fun withMigratedAppearance(): LibraryFile? = when {
+        appearanceMigrated || appearance !in LEGACY_APPEARANCES -> null
+        else -> copy(appearance = "system", appearanceMigrated = true)
     }
 
     internal fun withProfileName(input: String): LibraryFile {
@@ -209,15 +221,11 @@ data class LibraryFile(
         return copy(profileName = name)
     }
 
-    /** 只有主动切换日间底色时，才让默认纸张一起切换，保留其他自选纸色。 */
-    internal fun withDayAppearance(mode: String): LibraryFile {
-        if (mode !in setOf("light", "white") || dayAppearance == mode) return this
-        val paper = when {
-            mode == "white" && settings.theme == "paper" -> "white"
-            mode == "light" && settings.theme == "white" -> "paper"
-            else -> settings.theme
-        }
-        return copy(appearance = mode, lastDayAppearance = mode, settings = settings.copy(theme = paper))
+    companion object {
+        /** 设置里可选的外观：跟随系统、白天、夜晚。 */
+        val APPEARANCES = setOf("system", "light", "dark")
+        /** 旧版的固定外观：暖白、纯白、强制夜晚。 */
+        private val LEGACY_APPEARANCES = setOf("light", "white", "dark")
     }
 }
 
@@ -348,7 +356,3 @@ fun paletteOf(theme: String): ReaderPalette = when (theme) {
     "mist" -> ReaderPalette("晨雾", 0xFFEDF2F5, 0xFF29313A, 0xFF5E6873, false)
     else -> ReaderPalette("暖纸", 0xFFF6EED9, 0xFF30312D, 0xFF68695F, false)
 }
-
-/** System night replaces the paper for this session only. It does not rewrite the saved theme. */
-fun effectivePalette(theme: String, systemDark: Boolean): ReaderPalette =
-    if (systemDark) paletteOf("dark") else paletteOf(theme)

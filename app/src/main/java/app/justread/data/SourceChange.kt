@@ -20,13 +20,17 @@ internal data class SourceChange(val book: Book, val candidates: List<Candidate>
 }
 internal data class ChangeSummary(val changed: Int, val failed: Int, val skipped: Int, val reasons: List<String> = emptyList())
 
-/** Only explicit, enabled sources. A failed site cannot spoil the rest of a preview. */
+/**
+ * Only explicit, enabled sources. A failed site cannot spoil the rest of a preview.
+ * [onPreview] 在每次新增候选后回传该书的当前结果，让换源面板在全部书源查完前展示候选。
+ */
 internal suspend fun planSourceChanges(
     books: List<Book>, sources: List<BookSource>, options: ChangeSourceSettings,
     search: suspend (BookSource, String) -> List<SearchHit>, load: suspend (BookSource, SearchHit) -> Book,
     single: Boolean = false, keyword: String? = null,
     measure: suspend (Book, BookSource, Book) -> Int = { _, _, _ -> 0 },
     progress: (String) -> Unit = {},
+    onPreview: (SourceChange) -> Unit = {},
 ): List<SourceChange> {
     val eligible = sources.filter { it.enabled && it.searchUrl.isNotBlank() }.distinctBy { it.url }
     return books.distinctBy { it.id }.mapIndexed { index, book ->
@@ -48,14 +52,17 @@ internal suspend fun planSourceChanges(
                 } ?: continue
                 val loaded = load(source, hit)
                 if (loaded.sourceId != source.url || !matches(loaded.title, loaded.author) || loaded.chapters.none { !it.volume && !it.locked }) continue
-                if (single) {
+                val changed = if (single) {
                     val words = try { measure(book, source, loaded) }
                         catch (e: CancellationException) { throw e } catch (_: Exception) { 0 }
                     candidates += Candidate(source, loaded, words)
+                    true
                 } else if (candidates.isEmpty() || loaded.chapters.size > candidates.first().book.chapters.size) {
                     candidates.clear()
                     candidates += Candidate(source, loaded)
-                }
+                    true
+                } else false
+                if (changed) onPreview(SourceChange(book, candidates.toList(), failures))
             } catch (e: CancellationException) { throw e } catch (_: Exception) { failures++ }
         }
         if (single && options.sortByWordCount) candidates.sortByDescending { it.words }

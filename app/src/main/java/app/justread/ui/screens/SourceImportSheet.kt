@@ -3,26 +3,35 @@ package app.justread.ui.screens
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
@@ -35,17 +44,29 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.justread.ui.LibraryViewModel
+import app.justread.ui.PrimaryButton
+import app.justread.ui.SegmentedChoice
+import app.justread.ui.theme.BadgeRadius
+import app.justread.ui.theme.ButtonRadius
+import app.justread.ui.theme.FieldRadius
+import app.justread.ui.theme.MinTouchTarget
+import app.justread.ui.theme.SheetRadius
+import app.justread.ui.theme.bodyGutter
+import app.justread.ui.theme.designColors
 import java.net.URI
 
 private val importTabs = listOf("url" to "链接", "json" to "JSON 内容", "file" to "文件")
 private val previewFilters = listOf("all" to "全部", "new" to "新增", "duplicate" to "重复", "invalid" to "无效")
 private const val SOURCE_FILE_LIMIT_BYTES = app.justread.source.SourceImport.MAX_BYTES
+private val sourceImportShape = RoundedCornerShape(topStart = SheetRadius, topEnd = SheetRadius)
 
 /** Selection state of a staged source preview. Kept per sheet so it never leaks into another page. */
 internal class SourcePreviewState {
@@ -62,10 +83,7 @@ internal class SourcePreviewState {
     }
 }
 
-/**
- * Import from a link, pasted JSON or a file. The input is parsed into a preview first;
- * nothing is saved until the reader confirms the selection.
- */
+/** 链接、JSON 内容和文件沿用同一份选择预览，由读者确认后才保存。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SourceImportSheet(model: LibraryViewModel, onClose: () -> Unit) {
@@ -189,7 +207,12 @@ internal fun SourceImportSheet(model: LibraryViewModel, onClose: () -> Unit) {
         onDismissRequest = { dismiss() },
         sheetGesturesEnabled = !preview,
         sheetState = sheetState,
+        shape = sourceImportShape,
         containerColor = MaterialTheme.colorScheme.surface,
+        scrimColor = MaterialTheme.designColors.scrim,
+        dragHandle = null,
+        // 由原生弹层消费系统栏和输入法安全区，让正文和底栏在同一可用高度内测量。
+        contentWindowInsets = { WindowInsets.safeDrawing },
     ) {
         SheetFrame(
             title = "导入书源",
@@ -201,10 +224,11 @@ internal fun SourceImportSheet(model: LibraryViewModel, onClose: () -> Unit) {
                 SourcePreviewPane(model, origin, previewState, onReparse = { reset() })
                 return@SheetFrame
             }
-            ChipRow(
+            SegmentedChoice(
                 options = importTabs,
                 selected = importTabs.first { it.first == tab },
                 label = { it.second },
+                modifier = Modifier.fillMaxWidth(),
                 onSelect = { next ->
                     if (next.first != tab) {
                         tab = next.first
@@ -212,6 +236,13 @@ internal fun SourceImportSheet(model: LibraryViewModel, onClose: () -> Unit) {
                     }
                 },
             )
+            val colors = MaterialTheme.colorScheme
+            val fieldColors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = colors.surfaceVariant,
+                unfocusedContainerColor = colors.surfaceVariant,
+                unfocusedBorderColor = colors.outlineVariant,
+            )
+            val fieldShape = RoundedCornerShape(FieldRadius)
             when (tab) {
                 "url" -> OutlinedTextField(
                     value = url,
@@ -224,6 +255,8 @@ internal fun SourceImportSheet(model: LibraryViewModel, onClose: () -> Unit) {
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                     modifier = Modifier.fillMaxWidth(),
+                    shape = fieldShape,
+                    colors = fieldColors,
                 )
                 "json" -> OutlinedTextField(
                     value = json,
@@ -236,6 +269,8 @@ internal fun SourceImportSheet(model: LibraryViewModel, onClose: () -> Unit) {
                     minLines = 5,
                     maxLines = 8,
                     modifier = Modifier.fillMaxWidth(),
+                    shape = fieldShape,
+                    colors = fieldColors,
                 )
                 else -> GroupCard {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -273,19 +308,18 @@ internal fun SourceImportSheet(model: LibraryViewModel, onClose: () -> Unit) {
                 }
             }
             if (!pending && tab != "file") {
-                Button(
+                PrimaryButton(
+                    label = "预览导入",
                     onClick = { requestPreview() },
                     enabled = !model.busy,
                     modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("预览导入")
-                }
+                )
             }
         }
     }
 }
 
-/** Preview of sources staged by a subscription fetch: select, then save or cancel. */
+/** 展示订阅读取的配置，沿用导入弹层的选择和去重控件，保存或取消由读者确认。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SourcePreviewSheet(model: LibraryViewModel, origin: String, onClose: () -> Unit) {
@@ -327,7 +361,11 @@ internal fun SourcePreviewSheet(model: LibraryViewModel, origin: String, onClose
             onClose()
         },
         sheetState = sheetState,
+        shape = sourceImportShape,
         containerColor = MaterialTheme.colorScheme.surface,
+        scrimColor = MaterialTheme.designColors.scrim,
+        dragHandle = null,
+        contentWindowInsets = { WindowInsets.safeDrawing },
     ) {
         SheetFrame(
             title = "书源预览",
@@ -385,23 +423,41 @@ private fun ColumnScope.SourcePreviewPane(
 
     val eligibleRows = filtered.filter { !it.batchDuplicate && (!it.existing || state.updateDuplicates) }
     val allSelected = eligibleRows.isNotEmpty() && eligibleRows.all { it.source.url !in state.excluded }
-    LazyColumn(Modifier.fillMaxWidth().weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    // 列表使用 SheetFrame 留给正文的高度，滚动到末尾也不会被保存底栏覆盖。
+    LazyColumn(Modifier.fillMaxWidth().weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(origin, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Notice(origin, modifier = Modifier.weight(1f))
                 if (onReparse != null) TextButton(onClick = onReparse) { Text("重新选择") }
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                PreviewStat("新增", newCount)
-                PreviewStat("重复", duplicateCount)
-                PreviewStat("无效", invalidCount)
+        }
+        item {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PreviewStat("新增", newCount, Modifier.weight(1f), highlighted = true)
+                PreviewStat("重复", duplicateCount, Modifier.weight(1f))
+                PreviewStat("无效", invalidCount, Modifier.weight(1f))
             }
-            if (rows.any { it.existing }) Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(state.updateDuplicates, { state.updateDuplicates = it })
-                Text("更新已有规则，保留本地启用状态和排序", style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.weight(1f))
+        }
+        if (rows.any { it.existing }) {
+            item {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = MinTouchTarget)
+                        .toggleable(state.updateDuplicates, role = Role.Checkbox) { state.updateDuplicates = it },
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(checked = state.updateDuplicates, onCheckedChange = null)
+                    Text(
+                        "更新已有规则，保留本地启用状态和排序",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             }
+        }
+        item {
             ChipRow(options = previewFilters, selected = previewFilters.first { it.first == state.filter },
                 label = { it.second }, onSelect = { state.filter = it.first })
         }
@@ -436,65 +492,100 @@ private fun ColumnScope.SourcePreviewPane(
 }
 
 @Composable
-private fun PreviewStat(label: String, value: Int) {
-    Column {
-        Text(value.toString(), style = MaterialTheme.typography.titleLarge)
-        Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+private fun PreviewStat(label: String, value: Int, modifier: Modifier, highlighted: Boolean = false) {
+    val colors = MaterialTheme.colorScheme
+    val border = if (highlighted) colors.primary.copy(alpha = 0.22f).compositeOver(colors.outlineVariant) else colors.outlineVariant
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(FieldRadius),
+        color = if (highlighted) colors.secondaryContainer else colors.surfaceVariant,
+        border = BorderStroke(1.dp, border),
+    ) {
+        Column(Modifier.padding(horizontal = 4.dp, vertical = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(value.toString(), style = MaterialTheme.typography.headlineMedium,
+                color = if (highlighted) colors.onSecondaryContainer else colors.onSurface)
+            Text(label, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
     }
 }
 
 @Composable
 private fun PreviewRow(row: SourcePreviewRow, eligible: Boolean, checked: Boolean, onChecked: (Boolean) -> Unit) {
-    val kind = if (row.existing || row.batchDuplicate) "重复" else "新增"
+    val colors = MaterialTheme.colorScheme
+    val duplicate = row.existing || row.batchDuplicate
     val reason = when {
         row.batchDuplicate -> "本次内容中地址重复，保留第一条。"
         row.existing -> "已有相同地址的配置。"
         else -> "可以新增。"
     }
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(enabled = eligible) { onChecked(!checked) }
-            .padding(vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    val container = when {
+        checked -> colors.secondaryContainer
+        !eligible -> colors.surfaceVariant
+        else -> colors.surface
+    }
+    val border = if (checked) colors.primary.copy(alpha = 0.22f).compositeOver(colors.outlineVariant) else colors.outlineVariant
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(FieldRadius),
+        color = container,
+        border = BorderStroke(1.dp, border),
     ) {
-        Checkbox(checked = checked, onCheckedChange = onChecked, enabled = eligible)
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(
+            modifier = Modifier
+                .heightIn(min = 76.dp)
+                .toggleable(checked, enabled = eligible, role = Role.Checkbox, onValueChange = onChecked)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Checkbox(checked = checked, onCheckedChange = null, enabled = eligible)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    row.source.name.ifBlank { "未命名配置" },
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    row.source.url,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(reason, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
             Text(
-                row.source.name.ifBlank { "未命名配置" },
-                style = MaterialTheme.typography.titleMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                if (duplicate) "重复" else "新增",
+                modifier = Modifier
+                    .align(Alignment.Top)
+                    .background(if (duplicate) colors.surfaceVariant else colors.secondaryContainer, RoundedCornerShape(BadgeRadius))
+                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                style = MaterialTheme.typography.labelSmall,
+                color = if (duplicate) colors.onSurfaceVariant else colors.onSecondaryContainer,
             )
-            Text(
-                row.source.url,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(reason, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Text(
-            kind,
-            style = MaterialTheme.typography.labelSmall,
-            color = if (eligible) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
 }
 
 @Composable
 private fun SourcePreviewFooter(selectedCount: Int, busy: Boolean, onSave: () -> Unit, onCancel: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        TextButton(onClick = onCancel, enabled = !busy) { Text("取消") }
-        Button(
-            onClick = onSave,
-            enabled = selectedCount > 0 && !busy,
-            modifier = Modifier.weight(1f),
+    Column(Modifier.fillMaxWidth()) {
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = bodyGutter, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(if (selectedCount > 0) "确认保存 $selectedCount 条" else "先选择要保存的书源")
+            TextButton(onClick = onCancel, enabled = !busy) { Text("取消") }
+            Button(
+                onClick = onSave,
+                enabled = selectedCount > 0 && !busy,
+                modifier = Modifier.weight(1f).heightIn(min = MinTouchTarget),
+                shape = RoundedCornerShape(ButtonRadius),
+            ) {
+                Text(if (selectedCount > 0) "确认保存 $selectedCount 条" else "先选择要保存的书源")
+            }
         }
     }
 }

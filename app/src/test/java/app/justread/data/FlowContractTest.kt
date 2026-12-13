@@ -88,9 +88,11 @@ class FlowContractTest {
         assertEquals(1f / 120f, app.justread.ui.progressInBook(red.copy(chapterIndex = 1)), 0.0001f)
     }
 
-    @Test fun whiteAppearanceAndPaperSurviveBackupRoundTrip() {
+    @Test fun whiteAppearanceAndPaperSurviveInBackupsFromOlderVersions() {
         val payload = BackupPayload(appearance = "white", settings = ReaderSettings(theme = "white"))
-        assertEquals(payload, BackupCodec.decode(BackupCodec.encode(payload, null), null))
+        // 0.2.2 及更早版本的备份不带外观版本号，按旧形状手写；新版编码器只写当前三项，不会再写出 white。
+        val old = kotlinx.serialization.json.Json.encodeToString(BackupEnvelope.serializer(), BackupEnvelope(payload = payload))
+        assertEquals(payload, BackupCodec.decode(old.encodeToByteArray(), null))
     }
 
     @Test fun searchDistinguishesWholeTitleOrAuthorFromPartialMatches() {

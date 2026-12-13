@@ -133,7 +133,7 @@ private val anchorSaver = Saver<Anchor, IntArray>(
 internal data class FailedChapter(val jump: ChapterJump, val reason: String)
 private class LoadedChapter(val id: String, val text: List<String>)
 
-/** 按书库记录和字符锚点打开正文，明暗切换只重绘纸色，归档版本来自本机记录。 */
+/** 按书库记录和字符锚点打开正文。保存的纸色决定阅读面，归档版本来自本机记录。 */
 @Composable
 fun ReaderScreen(
     model: LibraryViewModel,
@@ -483,8 +483,6 @@ private fun ReaderContent(
         pages.isEmpty() -> "排版中"
         else -> "本章 ${currentPage + 1} / ${pages.size}"
     }
-    val atFirstPage = !paged || currentPage == 0
-    val atLastPage = !paged || currentPage >= pages.lastIndex
     fun slicesOf(page: Int): List<PageSlice> = if (paged) {
         pages.getOrNull(page).orEmpty()
     } else {
@@ -738,16 +736,13 @@ private fun ReaderContent(
                 )
                 ReaderBottomBar(
                     tones = tones,
-                    previousLabel = if (atFirstPage) "上一章" else "上一页",
-                    nextLabel = when {
-                        !atLastPage -> "下一页"
-                        chapter < book.chapters.lastIndex -> "下一章"
-                        else -> "读完了"
-                    },
-                    previousEnabled = chapter > 0 || !atFirstPage,
+                    previousLabel = "上一章",
+                    nextLabel = "下一章",
+                    previousEnabled = chapter > 0,
+                    nextEnabled = chapter < book.chapters.lastIndex,
                     location = "第 ${chapter + 1} / $chapterCount 章",
-                    onPrevious = { turn(-1) },
-                    onNext = { turn(1) },
+                    onPrevious = { if (!loading && pending == null && chapter > 0) openChapter(chapter - 1, Anchor(), toEnd = true) },
+                    onNext = { if (!loading && pending == null && chapter < book.chapters.lastIndex) openChapter(chapter + 1, Anchor()) },
                     onToc = { sheet = ReaderSheet.Toc },
                     onSource = { sheet = ReaderSheet.Source },
                     onNotes = { sheet = ReaderSheet.Notes },
@@ -804,6 +799,7 @@ private fun ReaderContent(
         },
         onRetryRefresh = { sheet = null; if (!refreshing) refreshToken++ },
         onRestart = { sheet = null; model.setFinished(book.id, false); openChapter(0, Anchor()) },
+        onFinish = { finish() },
         onHideChrome = { chrome = false },
         onBack = onBack,
         onSwitched = switched@{ updated, mode ->
@@ -926,6 +922,7 @@ private fun ReaderTopBar(
     onRefresh: () -> Unit,
     onMore: () -> Unit,
 ) {
+    val refreshTint = if (canRefresh || refreshing) tones.ink else tones.muted
     Row(
         Modifier
             .fillMaxWidth()
@@ -937,7 +934,7 @@ private fun ReaderTopBar(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         IconButton(onClick = onBack, modifier = Modifier.size(44.dp)) {
-            Icon(Icons.AutoMirrored.Outlined.ArrowBack, "退出阅读", tint = tones.muted)
+            Icon(Icons.AutoMirrored.Outlined.ArrowBack, "退出阅读", tint = tones.ink)
         }
         Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(title, color = tones.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -952,15 +949,15 @@ private fun ReaderTopBar(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (refreshing) {
-                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.7.dp, color = tones.muted)
+                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.7.dp, color = refreshTint)
             } else {
-                Icon(Icons.Outlined.Refresh, null, tint = tones.muted, modifier = Modifier.size(18.dp))
+                Icon(Icons.Outlined.Refresh, null, tint = refreshTint, modifier = Modifier.size(18.dp))
             }
             Spacer(Modifier.width(4.dp))
-            Text(if (refreshing) "载入中" else "刷新", color = tones.muted, fontSize = 12.sp)
+            Text(if (refreshing) "载入中" else "刷新", color = refreshTint, fontSize = 12.sp)
         }
         IconButton(onClick = onMore, modifier = Modifier.size(44.dp)) {
-            Icon(Icons.Outlined.MoreVert, "阅读更多选项", tint = tones.muted)
+            Icon(Icons.Outlined.MoreVert, "阅读更多选项", tint = tones.ink)
         }
     }
     Box(Modifier.fillMaxWidth().height(1.dp).background(tones.line))
@@ -972,6 +969,7 @@ private fun ReaderBottomBar(
     previousLabel: String,
     nextLabel: String,
     previousEnabled: Boolean,
+    nextEnabled: Boolean,
     location: String,
     onPrevious: () -> Unit,
     onNext: () -> Unit,
@@ -990,13 +988,13 @@ private fun ReaderBottomBar(
         ) {
             StepButton(previousLabel, Icons.Outlined.ChevronLeft, true, previousEnabled, tones, onPrevious)
             TextButton(onClick = onToc) { Text(location, color = tones.muted, fontSize = 12.sp, maxLines = 1) }
-            StepButton(nextLabel, Icons.Outlined.ChevronRight, false, true, tones, onNext)
+            StepButton(nextLabel, Icons.Outlined.ChevronRight, false, nextEnabled, tones, onNext)
         }
         Box(Modifier.fillMaxWidth().padding(horizontal = 18.dp).height(1.dp).background(tones.line))
         Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp).padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ToolButton("目录", Icons.Outlined.FormatListBulleted, tones, onToc, Modifier.weight(1f))
-            ToolButton("换源", Icons.Outlined.SwapHoriz, tones, onSource, Modifier.weight(1f), enabled = sourceEnabled)
             ToolButton("笔记", Icons.Outlined.EditNote, tones, onNotes, Modifier.weight(1f))
+            ToolButton("换源", Icons.Outlined.SwapHoriz, tones, onSource, Modifier.weight(1f), enabled = sourceEnabled)
             ToolButton("排版", Icons.Outlined.TextFields, tones, onTypography, Modifier.weight(1f))
         }
         Spacer(Modifier.height(WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding().coerceAtLeast(15.dp)))

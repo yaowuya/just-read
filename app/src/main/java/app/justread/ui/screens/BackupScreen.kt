@@ -3,31 +3,25 @@ package app.justread.ui.screens
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import app.justread.ui.BackupState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,23 +30,27 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.justread.R
+import app.justread.ui.BackupState
 import app.justread.ui.DesignIcon
+import app.justread.ui.GroupRow
 import app.justread.ui.LibraryViewModel
+import app.justread.ui.PrimaryButton
+import app.justread.ui.SecondaryButton
+import app.justread.ui.TextActionButton
+import app.justread.ui.theme.FieldRadius
+import app.justread.ui.theme.designColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/**
- * Local export and restore with a preview before anything is written.
- * The WebDAV section stores an address on this device only; no connection is made or faked.
- */
+/** Exports local reading data and previews backups before merging. WebDAV only stores configuration locally. */
 @Composable
 internal fun BackupPage(model: LibraryViewModel, onBack: () -> Unit) {
     val snapshot by model.library.collectAsStateWithLifecycle()
@@ -70,6 +68,8 @@ internal fun BackupPage(model: LibraryViewModel, onBack: () -> Unit) {
     var includeSettings by rememberSaveable { mutableStateOf(false) }
     var webDavOpen by rememberSaveable { mutableStateOf(false) }
     var awaitingExport by rememberSaveable { mutableStateOf(false) }
+    // 只保存是否要求加密，不把密码放进系统保存的页面状态。
+    var exportNeedsPassword by rememberSaveable { mutableStateOf(false) }
     var awaitingImport by rememberSaveable { mutableStateOf(false) }
     var endpoint by remember(file.webDavEndpoint) { mutableStateOf(file.webDavEndpoint.orEmpty()) }
 
@@ -105,8 +105,16 @@ internal fun BackupPage(model: LibraryViewModel, onBack: () -> Unit) {
 
     val exporter = rememberLauncherForActivityResult(CreateLocalDocument("application/json")) { uri: Uri? ->
         val expected = awaitingExport
+        val needsPassword = exportNeedsPassword
         awaitingExport = false
-        if (expected && uri != null) save(uri)
+        exportNeedsPassword = false
+        if (!expected || uri == null) return@rememberLauncherForActivityResult
+        if (needsPassword && password.isEmpty()) {
+            // 进程被系统回收后密码不会恢复；不能把用户要求加密的备份改成明文写出。
+            model.message = "未写入备份。请重新输入密码后再导出。"
+            return@rememberLauncherForActivityResult
+        }
+        save(uri)
     }
     val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         val expected = awaitingImport
@@ -122,46 +130,41 @@ internal fun BackupPage(model: LibraryViewModel, onBack: () -> Unit) {
         PageColumn {
             BusyBar(busy)
             Column(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                modifier = Modifier.fillMaxWidth().padding(vertical = 22.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Box(
-                    Modifier
-                        .size(72.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    DesignIcon(
-                        R.drawable.ic_design_archive,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(30.dp),
-                    )
-                }
-                Text("把阅读留住。", style = MaterialTheme.typography.headlineMedium)
+                DesignIcon(
+                    R.drawable.ic_design_archive,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(34.dp),
+                )
+                Text("把阅读留住。", style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center)
                 Text(
                     "本地书、阅读位置和笔记，一起带走。",
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
                 )
             }
             GroupCard {
-                TaskRow(
+                GroupRow(
                     icon = R.drawable.ic_design_download,
                     title = "导出备份",
-                    subtitle = "生成当前阅读数据的 JSON 文件",
+                    summary = "生成当前阅读数据的 JSON 文件",
                     enabled = !busy,
+                    showDivider = true,
                     onClick = {
                         awaitingExport = true
+                        exportNeedsPassword = password.isNotEmpty()
+                        saveError = null
                         exporter.launch("只看书_备份_${stampLabel(System.currentTimeMillis()).substringBefore(' ')}.json")
                     },
                 )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                TaskRow(
+                GroupRow(
                     icon = R.drawable.ic_design_upload,
                     title = "从备份恢复",
-                    subtitle = "先预览内容，再确认恢复",
+                    summary = if (restoring) "正在恢复备份…" else "先预览内容，再确认恢复",
                     enabled = !busy,
                     onClick = {
                         awaitingImport = true
@@ -172,20 +175,17 @@ internal fun BackupPage(model: LibraryViewModel, onBack: () -> Unit) {
             OutlinedTextField(
                 value = password,
                 onValueChange = { password = it },
-                label = { Text("密码，可留空") },
+                label = { Text("备份密码，可留空") },
+                supportingText = { Text("加密导出或恢复加密备份时，请先填写密码。") },
                 visualTransformation = PasswordVisualTransformation(),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
-            )
-            Text(
-                "包含本地书、笔记、标注、分组、阅读记录和设置。网络书和书源需单独管理。请记好备份密码。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                shape = RoundedCornerShape(FieldRadius),
             )
             if (saveError != null) {
                 Notice(saveError.orEmpty(), icon = Icons.Outlined.ErrorOutline, tone = StatusTone.Bad)
                 if (android.os.Build.VERSION.SDK_INT >= 29) {
-                    OutlinedButton(onClick = { save(null) }, enabled = !busy) { Text("保存到下载文件夹") }
+                    SecondaryButton("保存到下载文件夹", onClick = { save(null) }, enabled = !busy)
                 }
             }
             if (state is BackupState.Failed) {
@@ -202,7 +202,7 @@ internal fun BackupPage(model: LibraryViewModel, onBack: () -> Unit) {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Icon(Icons.Outlined.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Icon(Icons.Outlined.CheckCircle, contentDescription = null, tint = MaterialTheme.designColors.success)
                             Text("恢复完成。", style = MaterialTheme.typography.titleMedium)
                         }
                         Text(
@@ -211,8 +211,8 @@ internal fun BackupPage(model: LibraryViewModel, onBack: () -> Unit) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Button(onClick = onBack) { Text("返回") }
-                            TextButton(onClick = model::cancelBackup) { Text("继续") }
+                            PrimaryButton("返回", onBack)
+                            TextActionButton("继续", model::cancelBackup)
                         }
                     }
                 }
@@ -258,34 +258,25 @@ internal fun BackupPage(model: LibraryViewModel, onBack: () -> Unit) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            OutlinedButton(
-                                onClick = {
-                                    model.cancelBackup()
-                                },
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Text("取消")
-                            }
-                            Button(
-                                onClick = {
-                                    model.confirmBackup(includeSettings && preview.settings != null)
-                                },
+                            SecondaryButton("取消", model::cancelBackup, Modifier.weight(1f))
+                            PrimaryButton(
+                                label = "确认恢复",
+                                onClick = { model.confirmBackup(includeSettings && preview.settings != null) },
                                 enabled = (preview.books.isNotEmpty() || includeSettings && preview.settings != null) && !busy,
                                 modifier = Modifier.weight(1f),
-                            ) {
-                                Text(if (restoring) "正在恢复…" else "确认恢复")
-                            }
+                            )
                         }
                     }
                 }
             }
+            Notice("备份包含本地书、笔记、标注、分组、阅读记录和设置。网络书和书源需单独管理。请妥善保存备份文件与密码。")
             SectionLabel("云同步")
             GroupCard {
                 TaskRow(
                     icon = Icons.Outlined.CloudOff,
                     title = "WebDAV",
                     subtitle = if (file.webDavEndpoint.isNullOrBlank()) {
-                        "连接自己的存储空间（只保存地址）"
+                        "保存服务器地址到本机"
                     } else {
                         "已保存服务器地址：${file.webDavEndpoint}"
                     },
@@ -304,15 +295,11 @@ internal fun BackupPage(model: LibraryViewModel, onBack: () -> Unit) {
                             modifier = Modifier.fillMaxWidth(),
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Button(onClick = { model.saveWebDav(endpoint) }) { Text("保存到本机") }
-                            TextButton(
-                                onClick = {
-                                    endpoint = ""
-                                    model.saveWebDav("")
-                                },
-                            ) {
-                                Text("清除地址")
-                            }
+                            PrimaryButton("保存到本机", { model.saveWebDav(endpoint) })
+                            TextActionButton("清除地址", {
+                                endpoint = ""
+                                model.saveWebDav("")
+                            })
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(file.webDavAutomatic, { model.setWebDavAutomatic(it) })

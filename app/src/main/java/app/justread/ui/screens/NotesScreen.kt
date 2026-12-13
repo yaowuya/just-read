@@ -3,6 +3,7 @@ package app.justread.ui.screens
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -20,21 +21,19 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -58,11 +57,14 @@ import app.justread.domain.ReaderMark
 import app.justread.domain.markDisplay
 import app.justread.domain.matches
 import app.justread.reader.draftKey
-import app.justread.ui.BookCover
 import app.justread.ui.DesignIcon
 import app.justread.ui.IconAction
 import app.justread.ui.LibraryViewModel
-import app.justread.ui.theme.PageGutter
+import app.justread.ui.SegmentedChoice
+import app.justread.ui.TextActionButton
+import app.justread.ui.theme.SearchFieldRadius
+import app.justread.ui.theme.SourceCardRadius
+import app.justread.ui.theme.bodyGutter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -159,8 +161,8 @@ internal suspend fun resolveNoteRecords(
 }
 
 /**
- * Saved thoughts and bookmarks: filter by kind, book or text; edit with a kept draft;
- * jump back to the exact passage; export the current selection.
+ * Groups saved notes and marks separately from bookmarks. Search and book filters also limit
+ * exports. Entries with verified positions can jump to the original passage, and the editor keeps drafts.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -245,17 +247,18 @@ internal fun NotesPage(
         },
     ) {
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = PageGutter, vertical = 12.dp),
+            modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant),
+            contentPadding = PaddingValues(horizontal = bodyGutter, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (model.busy || records == null) item { BusyBar(true) }
             item {
-                ChipRow(
+                SegmentedChoice(
                     options = listOf("notes", "bookmarks"),
                     selected = tab,
                     label = { if (it == "bookmarks") "书签 ${bookmarks.size}" else "$noteLabel ${thoughts.size}" },
                     onSelect = { tab = it },
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
             item {
@@ -266,6 +269,7 @@ internal fun NotesPage(
                     leadingIcon = { DesignIcon(R.drawable.ic_design_search) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(SearchFieldRadius),
                 )
             }
             if (bookId == null && (choices.size > 2 || activeBook.isNotEmpty())) {
@@ -376,49 +380,73 @@ private fun NoteCard(
 ) {
     val note = record.note
     val chapter = record.chapterIndex?.let { book?.chapters?.getOrNull(it) }
-    val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (book != null) BookCover(book, Modifier.width(28.dp))
-            Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
-                Text(book?.title ?: "已移除的书籍", style = MaterialTheme.typography.labelLarge,
-                    color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                val label = if (record.mark != null) "标注 · " else ""
-                Text(label + timeLabel(note.createdAt), style = MaterialTheme.typography.labelSmall, color = muted)
-            }
-            if (onEdit != null) {
-                IconButton(onClick = onEdit) {
-                    Icon(Icons.Outlined.Edit, contentDescription = "编辑摘记", modifier = Modifier.size(20.dp))
-                }
-            }
-            IconButton(onClick = onDelete) {
-                Icon(Icons.Outlined.DeleteOutline, contentDescription = "删除${record.kind}", modifier = Modifier.size(20.dp))
-            }
-        }
-        Column(
-            Modifier.fillMaxWidth().clickable(enabled = chapter != null, onClickLabel = "回到原文", onClick = onOpen),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
-                Box(Modifier.width(2.dp).fillMaxHeight().background(MaterialTheme.colorScheme.primary))
-                Text(record.quote, style = MaterialTheme.typography.bodyLarge, color = muted,
-                    modifier = Modifier.padding(start = 12.dp))
-            }
-            if (note.body.isNotBlank()) Text(note.body, style = MaterialTheme.typography.bodyMedium)
-            if (hasDraft) StatusPill("有未保存的草稿", StatusTone.Warn)
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(SourceCardRadius),
+        color = colors.surface,
+        border = BorderStroke(1.dp, colors.outlineVariant),
+    ) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(chapter?.title ?: record.mark?.unavailableLabel(book) ?: "无法定位原文", maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.bodySmall, color = muted, modifier = Modifier.weight(1f))
-                if (chapter != null) {
-                    Text("回到原文", style = MaterialTheme.typography.labelMedium, color = muted)
-                    DesignIcon(R.drawable.ic_design_chevron_right, modifier = Modifier.size(16.dp), tint = muted)
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        book?.title ?: "已移除的书籍",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val label = if (record.mark != null) "标注 · " else ""
+                    Text(label + timeLabel(note.createdAt), style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                }
+                if (onEdit != null) {
+                    IconButton(onClick = onEdit) {
+                        Icon(Icons.Outlined.Edit, contentDescription = "编辑摘记", modifier = Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+                    }
+                }
+                IconButton(onClick = onDelete) {
+                    Icon(Icons.Outlined.DeleteOutline, contentDescription = "删除${record.kind}", modifier = Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+                }
+            }
+            Column(
+                Modifier.fillMaxWidth()
+                    .clickable(enabled = chapter != null, onClickLabel = "回到原文", onClick = onOpen)
+                    .padding(bottom = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                NoteExcerpt(record.quote)
+                if (note.body.isNotBlank()) Text(note.body, style = MaterialTheme.typography.bodyMedium)
+                if (hasDraft) StatusPill("有未保存的草稿", StatusTone.Warn)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        chapter?.title ?: record.mark?.unavailableLabel(book) ?: "无法定位原文",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (chapter != null) {
+                        Text("回到原文", style = MaterialTheme.typography.labelMedium, color = colors.primary)
+                        DesignIcon(R.drawable.ic_design_chevron_right, modifier = Modifier.size(16.dp), tint = colors.primary)
+                    }
                 }
             }
         }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     }
 }
 
+/** Keep the excerpt distinct from the reader's own text in both the list and editor. */
+@Composable
+private fun NoteExcerpt(quote: String, modifier: Modifier = Modifier) {
+    Row(modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+        Box(Modifier.width(2.dp).fillMaxHeight().background(MaterialTheme.colorScheme.primary))
+        Text(quote, modifier = Modifier.padding(start = 12.dp), style = MaterialTheme.typography.bodyLarge)
+    }
+}
+
+/** Closing flushes the latest draft even if the debounce has not elapsed. Saving still requires nonblank text. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun NoteEditSheet(
@@ -457,7 +485,7 @@ private fun NoteEditSheet(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Text(note.quote, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            NoteExcerpt(note.quote, Modifier.background(MaterialTheme.colorScheme.surfaceVariant).padding(end = 12.dp))
             OutlinedTextField(
                 value = text,
                 onValueChange = { if (it.length <= 2000) text = it },
@@ -466,17 +494,22 @@ private fun NoteEditSheet(
                 placeholder = { Text("此刻想到的，留给下一次阅读……") },
                 minLines = 5,
                 modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(SearchFieldRadius),
             )
             Text(
                 if (text.isBlank()) "写一点想法再保存吧。" else "关闭时保留草稿，保存修改后才会更新摘记。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(onClick = ::close, modifier = Modifier.weight(1f)) { Text("稍后再写") }
-                Button(onClick = { onSave(text) }, enabled = text.isNotBlank(), modifier = Modifier.weight(1f)) { Text("保存修改") }
-            }
-            TextButton(onClick = { confirmDiscard = true }, modifier = Modifier.fillMaxWidth()) { Text("放弃草稿") }
+            TextActionButton("放弃草稿", { confirmDiscard = true }, Modifier.align(Alignment.End), danger = true)
+            // 编辑区和保存操作一起滚动，键盘占用高度时仍能访问两者。
+            StickyActions(
+                primaryLabel = "保存修改",
+                onPrimary = { onSave(text) },
+                primaryEnabled = text.isNotBlank(),
+                secondaryLabel = "稍后再写",
+                onSecondary = ::close,
+            )
         }
     }
     if (confirmDiscard) {

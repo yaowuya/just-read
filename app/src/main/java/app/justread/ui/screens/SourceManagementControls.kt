@@ -1,19 +1,27 @@
 package app.justread.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -28,12 +36,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.justread.R
 import app.justread.data.SourceListChange
 import app.justread.data.SourceMove
 import app.justread.data.sourceTags
 import app.justread.data.validSourceGroup
 import app.justread.domain.BookSource
+import app.justread.ui.DesignIcon
 import app.justread.ui.LibraryViewModel
+import app.justread.ui.SecondaryButton
+import app.justread.ui.theme.ButtonRadius
+import app.justread.ui.theme.MinTouchTarget
 import app.justread.ui.theme.PageGutter
 
 @Composable
@@ -52,8 +65,10 @@ internal fun SourceCheckBar(progress: LibraryViewModel.CheckProgress, onCancel: 
     }
 }
 
+/** 展示常用批量操作；[compact] 时一并收进菜单，删除与停用仍走页面确认。 */
 @Composable
 internal fun SourceBatchMenu(
+    compact: Boolean,
     enabled: Boolean,
     canExport: Boolean,
     checkCount: Int,
@@ -67,24 +82,55 @@ internal fun SourceBatchMenu(
     onDelete: () -> Unit,
 ) {
     var open by remember { mutableStateOf(false) }
-    Box {
-        TextButton(onClick = { open = true }, enabled = enabled) { Text("批量操作") }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            @Composable fun action(label: String, available: Boolean = true, apply: () -> Unit) {
-                DropdownMenuItem(text = { Text(label) }, enabled = available, onClick = {
-                    open = false
-                    apply()
-                })
+    val colors = MaterialTheme.colorScheme
+    val buttonPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+    Row(
+        if (compact) Modifier else Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (!compact) {
+            SecondaryButton("启用", onEnable, Modifier.weight(1f), enabled, contentPadding = buttonPadding)
+            SecondaryButton("停用", onDisable, Modifier.weight(1f), enabled, contentPadding = buttonPadding)
+            OutlinedButton(
+                onClick = onDelete,
+                enabled = enabled,
+                modifier = Modifier.weight(1f).heightIn(min = MinTouchTarget),
+                shape = RoundedCornerShape(ButtonRadius),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = colors.errorContainer,
+                    contentColor = colors.onErrorContainer,
+                ),
+                border = BorderStroke(1.dp, if (enabled) colors.error.copy(alpha = 0.18f) else colors.outlineVariant),
+                contentPadding = buttonPadding,
+            ) {
+                Text("删除")
             }
-            action("检测所选已启用书源 ($checkCount)", checkCount > 0, onCheck)
-            action("添加分组") { onGroup(true) }
-            action("移除分组") { onGroup(false) }
-            action("清除失效标记", canClear, onClear)
-            HorizontalDivider()
-            action("启用", apply = onEnable)
-            action("停用", apply = onDisable)
-            action("导出", canExport, onExport)
-            action("删除", apply = onDelete)
+        }
+        Box {
+            IconButton(onClick = { open = true }, enabled = enabled) {
+                DesignIcon(R.drawable.ic_design_more, label = "更多批量操作", tint = LocalContentColor.current)
+            }
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                @Composable fun action(label: String, available: Boolean = true, apply: () -> Unit) {
+                    DropdownMenuItem(text = { Text(label) }, enabled = available, onClick = {
+                        open = false
+                        apply()
+                    })
+                }
+                if (compact) {
+                    action("启用", apply = onEnable)
+                    action("停用", apply = onDisable)
+                    action("删除", apply = onDelete)
+                    HorizontalDivider()
+                }
+                action("检测所选已启用书源 ($checkCount)", checkCount > 0, onCheck)
+                action("添加分组") { onGroup(true) }
+                action("移除分组") { onGroup(false) }
+                action("清除失效标记", canClear, onClear)
+                HorizontalDivider()
+                action("导出", canExport, onExport)
+            }
         }
     }
 }

@@ -16,15 +16,12 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -41,22 +38,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.justread.R
 import app.justread.domain.Book
 import app.justread.ui.BookCover
+import app.justread.ui.DesignBadge
 import app.justread.ui.DesignRow
 import app.justread.ui.IconAction
 import app.justread.ui.LibraryViewModel
+import app.justread.ui.PrimaryButton
 import app.justread.ui.ReadingAssistant
-import app.justread.ui.SectionTitle
+import app.justread.ui.SecondaryButton
 import app.justread.ui.TaskHeading
 import app.justread.ui.shelfStatus
-import app.justread.ui.theme.PageGutter
+import app.justread.ui.theme.bodyGutter
 
-/** 展示本机书库里已有的版本。已移出书架的书仍可从记录进入并恢复。 */
+/** 展示书库中已有版本的封面、目录和正文缓存。移出书架后仍可从阅读记录打开并恢复。 */
 @Composable
 fun BookDetails(
     model: LibraryViewModel,
@@ -72,7 +72,9 @@ fun BookDetails(
     var waitingUndo by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val context = LocalContext.current
-    Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+    val colors = MaterialTheme.colorScheme
+    val gutter = bodyGutter
+    Column(Modifier.fillMaxSize().background(colors.background).safeDrawingPadding()) {
         TaskHeading("书籍详情", onBack) {
             if (book != null) Column {
                 IconAction(R.drawable.ic_design_more, "书籍操作") { menu = true }
@@ -100,12 +102,14 @@ fun BookDetails(
             }
         }
         if (book == null) {
-            Text("找不到这本书。", Modifier.padding(PageGutter))
+            Text("找不到这本书。", Modifier.padding(gutter))
             return@Column
         }
         val inShelf = book.inShelf
         val cached = book.chapters.count { it.cached }
+        // 目录总数可来自书源或归档元数据，缓存数只计算本机已有的正文。
         val count = book.tocCount.takeIf { it > 0 } ?: book.chapters.size
+        val showCatalog = book.metadataOnly || book.chapters.isEmpty()
         val bookRead = { chapter: Int, paragraph: Int, offset: Int ->
             if (!book.inShelf) model.restoreShelf(listOf(book.id))
             onRead(book, chapter, paragraph, offset)
@@ -116,52 +120,83 @@ fun BookDetails(
                 waitingUndo = false
             }
         }
-        LazyColumn(Modifier.fillMaxWidth().weight(1f), contentPadding = PaddingValues(horizontal = PageGutter, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        LazyColumn(
+            Modifier.fillMaxWidth().weight(1f),
+            contentPadding = PaddingValues(horizontal = gutter, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             item {
-                Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    BookCover(book, Modifier.width(106.dp))
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 24.dp),
+                    horizontalArrangement = Arrangement.spacedBy(22.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    BookCover(book, Modifier.width(112.dp), aspectRatio = 112f / 164f)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(book.title, style = MaterialTheme.typography.headlineMedium)
-                        Text(book.author, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(book.sourceLabel.ifBlank { if (book.remote) "网络书籍" else "本地书籍" }, style = MaterialTheme.typography.bodySmall)
-                        if (book.isExcerpt) Text("节选", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (book.author.isNotBlank()) Text(book.author, color = colors.onSurfaceVariant)
+                        Text(book.sourceLabel.ifBlank { if (book.remote) "网络书籍" else "本地书籍" },
+                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        if (book.isExcerpt) DesignBadge("节选")
                     }
                 }
-                Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(16.dp)).padding(14.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween) {
-                    DetailMetric(count.toString(), "目录项")
-                    DetailMetric(cached.toString(), "已缓存正文")
-                    DetailMetric(shelfStatus(book), "阅读状态")
+                HorizontalDivider(color = colors.outlineVariant)
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 18.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    DetailMetric(count.toString(), "目录项", Modifier.weight(1f))
+                    DetailMetric(cached.toString(), "已缓存正文", Modifier.weight(1f))
+                    DetailMetric(shelfStatus(book), "阅读状态", Modifier.weight(1f))
                 }
+                HorizontalDivider(color = colors.outlineVariant)
             }
             if (book.description.isNotBlank()) item {
-                SectionTitle("关于这本书", Modifier.padding(top = 12.dp, bottom = 6.dp))
-                Text(book.description, style = MaterialTheme.typography.bodyMedium)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("关于这本书")
+                    Text(book.description, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                }
+            }
+            if (book.metadataOnly) item {
+                Notice("当前版本仅收录书目和目录，可查看来源或尝试换源。")
             }
             item {
-                if (book.metadataOnly) {
-                    Text("已收录书目和目录，可查看来源或尝试换源。", Modifier.padding(vertical = 9.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
                 DesignRow(R.drawable.ic_design_list, "目录", book.latestChapter.ifBlank { book.chapters.firstOrNull()?.title.orEmpty() }) { section = "toc" }
+                HorizontalDivider(color = colors.outlineVariant)
                 if (book.remote || book.metadataOnly || book.archiveKey != null) {
                     DesignRow(R.drawable.ic_design_source, "当前书源", book.sourceLabel) { section = "sources" }
                 } else DesignRow(R.drawable.ic_design_file, "本地书籍", book.sourceLabel) { section = "provenance" }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                HorizontalDivider(color = colors.outlineVariant)
                 DesignRow(R.drawable.ic_design_info, "内容来源", book.provenance.ifBlank { book.sourceLabel }) { section = "provenance" }
+                HorizontalDivider(color = colors.outlineVariant)
             }
         }
         SnackbarHost(snackbar)
-        Row(Modifier.fillMaxWidth().padding(horizontal = PageGutter, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedButton(onClick = {
-                model.restoreShelf(listOf(book.id))
-            }, enabled = !inShelf && !model.busy, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text(if (inShelf) "已在书架" else "加入书架") }
-            Button(onClick = {
-                if (book.metadataOnly || book.chapters.isEmpty()) section = "toc"
-                else bookRead(book.chapterIndex, book.paragraphIndex, book.characterOffset)
-            }, enabled = !model.busy, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
-                Text(if (book.metadataOnly || book.chapters.isEmpty()) "查看目录" else if (book.lastOpenedAt == null) "开始阅读" else "继续阅读")
-            }
+        HorizontalDivider(color = colors.outlineVariant)
+        // 两个按钮的可用条件不同：已在书架时仍可阅读或查目录。
+        Row(
+            Modifier.fillMaxWidth().background(colors.surface)
+                .padding(start = gutter, end = gutter, top = 14.dp, bottom = 25.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            val buttonPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+            SecondaryButton(
+                label = if (inShelf) "已在书架" else "加入书架",
+                onClick = { model.restoreShelf(listOf(book.id)) },
+                modifier = Modifier.weight(1f),
+                enabled = !inShelf && !model.busy,
+                contentPadding = buttonPadding,
+            )
+            PrimaryButton(
+                label = if (showCatalog) "查看目录" else if (book.lastOpenedAt == null) "开始阅读" else "继续阅读",
+                onClick = {
+                    if (showCatalog) section = "toc"
+                    else bookRead(book.chapterIndex, book.paragraphIndex, book.characterOffset)
+                },
+                modifier = Modifier.weight(1.4f),
+                enabled = !model.busy,
+                contentPadding = buttonPadding,
+            )
         }
         when (section) {
             "cache" -> app.justread.ui.reader.CacheRangeDialog(model, book, book.chapterIndex, app.justread.ui.reader.readerTones(file.settings.theme)) { section = null }
@@ -211,15 +246,21 @@ fun BookDetails(
 }
 
 @Composable
-private fun DetailMetric(value: String, label: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(value, style = MaterialTheme.typography.titleMedium)
-        Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+internal fun DetailMetric(value: String, label: String, modifier: Modifier) {
+    Column(
+        modifier,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(value, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+        Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+            textAlign = TextAlign.Center)
     }
 }
 
+/** 目录弹窗；远程预览和已在书架的书共用同一套章节可用性与选择规则。 */
 @Composable
-private fun CatalogDialog(book: Book, onDismiss: () -> Unit, onSelect: (Int) -> Unit) {
+internal fun CatalogDialog(book: Book, onDismiss: () -> Unit, onSelect: (Int) -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     val entries = remember(book.chapters, query) { book.chapters.withIndex().filter { it.value.title.contains(query.trim(), true) } }
     AlertDialog(onDismissRequest = onDismiss, title = { Text("目录 · ${book.tocCount.takeIf { it > 0 } ?: book.chapters.size}") }, text = {

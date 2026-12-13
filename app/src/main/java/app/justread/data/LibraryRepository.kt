@@ -25,7 +25,6 @@ import app.justread.source.RuleEngine
 import app.justread.source.SourceHealth
 import app.justread.reader.textLength
 import app.justread.reader.localFraction
-import app.justread.text.TextRules
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
@@ -58,6 +57,25 @@ data class LibrarySnapshot(
 /** 一次搜索当前页的来源进度。失败和没有命中的来源都计入已完成。 */
 data class SearchProgress(val done: Int, val total: Int, val failures: Int, val error: String? = null)
 
+/**
+ * 启动读取用户书库，并完成一次性外观迁移。
+ * 迁移只在标记缺失且外观是旧固定值时改写索引；保存失败时保留磁盘上的原数据与标记，下次启动再试。
+ * 保存失败时返回未迁移的原书库、不抛异常；索引损坏仍由 open() 抛出。
+ */
+internal fun LibraryStore.openWithMigratedAppearance(): LibraryFile {
+    val saved = open()
+    val migrated = saved.withMigratedAppearance() ?: return saved
+    return try {
+        write(migrated)
+        migrated
+    } catch (_: Exception) {
+        saved
+    }
+}
+
+/** 同时进行的搜索请求数：足够覆盖大量书源，又不按书源数创建协程或连接。 */
+private const val SEARCH_WORKERS = 24
+
 class LibraryRepository(
     context: Context,
     private val http: SourceHttp = SourceHttp(),
@@ -78,12 +96,12 @@ class LibraryRepository(
         _state.value = _state.value.copy(loaded = false, failure = reason)
     }
 
-    /** 启动只读取用户书库。无索引才创建空库，解析失败不能按首次安装处理。 */
+    /** 启动只读取用户书库，并顺带完成一次性外观迁移。无索引才创建空库，解析失败不能按首次安装处理。 */
     suspend fun load() = withContext(Dispatchers.IO) {
         mutex.withLock {
             if (_state.value.loaded) return@withLock
             val saved = try {
-                store.open()
+                store.openWithMigratedAppearance()
             } catch (_: Exception) {
                 error("无法打开本地书库，原有数据已保留。请检查存储空间后重试。")
             }
@@ -250,8 +268,8 @@ class LibraryRepository(
 
     suspend fun setShelfGrid(grid: Boolean) = edit { it.copy(shelfGrid = grid) }
 
-    /** 修改日间底色，不覆盖系统当前的深色模式。 */
-    suspend fun setAppearance(mode: String) = edit { it.withDayAppearance(mode) }
+    /** 在跟随系统、白天、夜晚之间切换外观；阅读纸色单独保存，不随外观改变。 */
+    suspend fun setAppearance(mode: String) = edit { it.withAppearance(mode) }
 
     /** 昵称写入本地索引，与书架及其他阅读数据一起持久化。 */
     suspend fun setProfileName(name: String) = edit { it.withProfileName(name) }
@@ -380,7 +398,7 @@ class LibraryRepository(
         val responses = Channel<Pair<String, Result<List<SearchHit>>>>(8)
         val queue = java.util.concurrent.atomic.AtomicInteger()
         // 不随书源数量创建协程。暂停取消整组工作，已经交付的来源不再派发。
-        repeat(minOf(sources.size, 6)) {
+        repeat(minOf(sources.size, SEARCH_WORKERS)) {
             launch {
                 while (true) {
                     val source = sources.getOrNull(queue.getAndIncrement()) ?: break
@@ -499,14 +517,7 @@ class LibraryRepository(
         }
         next = next.copy(notes = notes, marks = marks, activities = activities,
             noteDrafts = (drafts + next.noteDrafts).entries.toList().takeLast(64).associate { it.toPair() })
-        if (includeSettings) {
-            val rules = (next.textRules + payload.textRules.filter { it.bookId == null || it.bookId in valid }).distinctBy { it.id }
-                .groupBy { it.bookId }.flatMap { (id, list) -> list.take(if (id == null) TextRules.MAX_GLOBAL else TextRules.MAX_PER_BOOK) }
-            val appearance = payload.appearance ?: next.appearance
-            next = next.copy(settings = payload.settings?.clamped() ?: next.settings, appearance = appearance,
-                lastDayAppearance = if (appearance == "white" || appearance == "light") appearance else next.lastDayAppearance,
-                presets = (next.presets + payload.presets).distinctBy { it.name.lowercase() }.distinctBy { it.id }.take(10), textRules = rules)
-        }
+        next = next.withRestoredSettings(payload, includeSettings, valid)
         next to added
     }
 
@@ -556,6 +567,7 @@ class LibraryRepository(
     internal suspend fun previewChanges(
         ids: List<String>, selected: Set<String>, options: app.justread.domain.ChangeSourceSettings,
         single: Boolean, keyword: String?, progress: (String) -> Unit,
+        onPreview: (SourceChange) -> Unit = {},
     ): List<SourceChange> {
         val file = _state.value.file
         val byId = file.books.associateBy { it.id }
@@ -568,7 +580,7 @@ class LibraryRepository(
             measure = { current, source, candidate ->
                 val i = matchEdition(current, candidate).index
                 queries.content(source, candidate.chapters[i], candidate.chapters.getOrNull(i + 1)?.url).sumOf { it.length }
-            }, progress = progress)
+            }, progress = progress, onPreview = onPreview)
     }
 
     suspend fun switchSource(bookId: String, hit: SearchHit, mode: String, confirm: ConfirmChapter): Book? {

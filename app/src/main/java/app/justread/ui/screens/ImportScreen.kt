@@ -5,21 +5,18 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -31,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -38,6 +36,11 @@ import app.justread.R
 import app.justread.importing.ImportedBook
 import app.justread.ui.DesignIcon
 import app.justread.ui.LibraryViewModel
+import app.justread.ui.PrimaryButton
+import app.justread.ui.SecondaryButton
+import app.justread.ui.TextActionButton
+import app.justread.ui.theme.GroupTitleStyle
+import app.justread.ui.theme.designColors
 
 private data class PickedDoc(
     val uri: Uri,
@@ -47,8 +50,8 @@ private data class PickedDoc(
 )
 
 /**
- * Local file import: system picker, staged preview, explicit confirmation.
- * Nothing is written to the shelf until the reader confirms, and cancelling keeps the page open.
+ * Imports local TXT and EPUB through the system picker. Cancelling the picker keeps the current
+ * preview, and an explicit confirmation is required to put the staged books on the shelf.
  */
 @Composable
 internal fun ImportPage(model: LibraryViewModel, onBack: () -> Unit) {
@@ -68,6 +71,8 @@ internal fun ImportPage(model: LibraryViewModel, onBack: () -> Unit) {
         val expected = awaitingPick
         awaitingPick = false
         if (!expected || uris.isEmpty()) return@rememberLauncherForActivityResult
+        // 收到新批次后旧预览即失效，即使这次的文件检查失败也不能确认上一批。
+        model.cancelImport()
         val docs = uris.map { uri ->
             val (name, size) = documentInfo(context, uri)
             PickedDoc(uri, name, size, classifyPick(name, size))
@@ -93,7 +98,6 @@ internal fun ImportPage(model: LibraryViewModel, onBack: () -> Unit) {
             return@rememberLauncherForActivityResult
         }
         pickError = null
-        model.cancelImport()
         staging = true
         model.stageImport(usable.map { it.uri })
     }
@@ -130,7 +134,7 @@ internal fun ImportPage(model: LibraryViewModel, onBack: () -> Unit) {
                         model.confirmImport()
                     },
                     primaryEnabled = !model.busy && !confirming,
-                    secondaryLabel = "取消",
+                    secondaryLabel = if (model.busy || confirming) null else "取消",
                     onSecondary = {
                         model.cancelImport()
                         accepted = emptyList()
@@ -143,53 +147,42 @@ internal fun ImportPage(model: LibraryViewModel, onBack: () -> Unit) {
     ) {
         PageColumn {
             BusyBar(model.busy)
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Box(
-                    Modifier
-                        .size(72.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)),
-                    contentAlignment = Alignment.Center,
+            GroupCard {
+                Column(
+                    modifier = Modifier.fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .padding(horizontal = 18.dp, vertical = 28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    DesignIcon(
-                        R.drawable.ic_design_folder,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(30.dp),
+                    DesignIcon(R.drawable.ic_design_file, modifier = Modifier.size(22.dp))
+                    Text("选择本地文件", style = GroupTitleStyle)
+                    Text(
+                        "TXT / EPUB · 每次最多 $IMPORT_BATCH_LIMIT 个",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                    SecondaryButton(
+                        label = "浏览文件",
+                        enabled = !model.busy,
+                        onClick = {
+                            awaitingPick = true
+                            picker.launch(
+                                arrayOf("text/plain", "application/epub+zip", "application/zip", "application/octet-stream"),
+                            )
+                        },
                     )
                 }
-                Text("把你的书，带进来", style = MaterialTheme.typography.headlineMedium)
-                Text(
-                    "喜欢的文字，不必重新寻找。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
-            GroupCard {
-                TaskRow(
-                    icon = R.drawable.ic_design_folder,
-                    title = "选择本地文件",
-                    subtitle = "TXT / EPUB · 每次最多 $IMPORT_BATCH_LIMIT 个",
-                    enabled = !model.busy,
-                    onClick = {
-                        awaitingPick = true
-                        picker.launch(
-                            arrayOf("text/plain", "application/epub+zip", "application/zip", "application/octet-stream"),
-                        )
-                    },
-                )
-            }
-            Notice("TXT 不超过 2 MiB，EPUB 不超过 20 MiB。文件只在本机解析，不上传。导入不会改动阅读设置和已有笔记。")
+            Notice("TXT 不超过 2 MiB，EPUB 不超过 20 MiB，每批合计不超过 32 MiB。文件只在本机解析。")
             pickError?.let { Notice(it, icon = Icons.Outlined.ErrorOutline, tone = StatusTone.Bad) }
             stageError?.let { Notice(it, icon = Icons.Outlined.ErrorOutline, tone = StatusTone.Bad) }
             if (rejected.isNotEmpty()) {
                 SectionLabel("需要处理的文件")
                 GroupCard {
                     rejected.forEachIndexed { index, doc ->
-                        if (index > 0) androidx.compose.material3.HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(doc.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(
@@ -208,7 +201,7 @@ internal fun ImportPage(model: LibraryViewModel, onBack: () -> Unit) {
                 GroupCard {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Icon(Icons.Outlined.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Icon(Icons.Outlined.CheckCircle, contentDescription = null, tint = MaterialTheme.designColors.success)
                             Text("已放入书架。", style = MaterialTheme.typography.titleMedium)
                         }
                         Text(
@@ -217,8 +210,8 @@ internal fun ImportPage(model: LibraryViewModel, onBack: () -> Unit) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Button(onClick = onBack) { Text("返回") }
-                            TextButton(onClick = { done = false }) { Text("继续导入") }
+                            PrimaryButton("返回", onBack)
+                            TextActionButton("继续导入", { done = false })
                         }
                     }
                 }

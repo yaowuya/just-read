@@ -5,6 +5,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,19 +38,16 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Layers
-import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -65,15 +64,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
@@ -93,25 +90,44 @@ import app.justread.domain.Book
 import app.justread.domain.BookSource
 import app.justread.source.SearchHit
 import app.justread.ui.BookCover
+import app.justread.ui.DesignBadge
 import app.justread.ui.DesignIcon
 import app.justread.ui.DesignRow
+import app.justread.ui.GroupRow
 import app.justread.ui.IconAction
 import app.justread.ui.LibraryViewModel
-import app.justread.ui.isNight
+import app.justread.ui.PrimaryButton
+import app.justread.ui.SecondaryButton
+import app.justread.ui.SegmentedChoice
+import app.justread.ui.TaskHeading
+import app.justread.ui.TextActionButton
+import app.justread.ui.theme.BadgeRadius
+import app.justread.ui.theme.BodyTextStyle
+import app.justread.ui.theme.CaptionStyle
+import app.justread.ui.theme.MinTouchTarget
+import app.justread.ui.theme.SearchFieldMinHeight
+import app.justread.ui.theme.SearchFieldRadius
+import app.justread.ui.theme.SegmentOptionRadius
+import app.justread.ui.theme.SegmentRadius
+import app.justread.ui.theme.SheetRadius
+import app.justread.ui.theme.SheetTitleStyle
 import app.justread.ui.theme.WideBreakpoint
+import app.justread.ui.theme.bodyGutter
+import app.justread.ui.theme.designColors
 import java.io.Serializable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-private val SearchGutter = 25.dp
+/** 远程详情的入口：主结果，加上同名书在其它书源上的搜索命中（换源候选）。 */
+data class RemoteBook(val hit: SearchHit, val candidates: List<SearchHit> = emptyList())
 
-/** 书架和发现共用搜索页。编辑时仅筛选本地数据，提交后才按选定范围请求书源。 */
+/** 搜书沿用应用外观。草稿仅筛选本地数据，提交后才按选定范围请求书源。 */
 @Composable
 fun SearchScreen(
     model: LibraryViewModel,
     onBack: () -> Unit,
     onDetails: (String) -> Unit,
-    onRemote: (SearchHit) -> Unit,
+    onRemote: (RemoteBook) -> Unit,
     onSources: () -> Unit,
 ) {
     val snapshot by model.library.collectAsStateWithLifecycle()
@@ -168,105 +184,140 @@ fun SearchScreen(
         onBack()
     }
     BackHandler(onBack = ::back)
-    MaterialTheme(colorScheme = searchColors()) {
-        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
-            Column(Modifier.widthIn(max = WideBreakpoint).fillMaxSize()) {
-                SearchControls(query, fieldFocus, selection.label(file.sources), exact,
-                    onChange = { value ->
-                        query = value.take(160)
-                        if (submitted.isNotEmpty() && query.trim() != submitted) abandon()
-                    },
-                    onSubmit = { submit(query) }, onBack = ::back, onScope = ::openScope, onExact = { exact = it })
-                if (hasRun) {
-                    key(submitted, selection) {
-                        SearchResults(model, submitted, targets, exact, local, shelf, onDetails, onRemote,
-                            onRetry = { submit(submitted) }, onMore = { submit(submitted, append = true) },
-                            onDisableExact = { exact = false }, onScope = ::openScope, onManage = ::manageSources)
-                    }
-                } else {
-                    SearchHistory(draft, file.searchHistory, local, targets.size, onDetails,
-                        onSearch = { submit(it) }, onRemove = { model.removeSearchHistory(it) },
-                        onClear = { model.clearSearchHistory() }, onManage = ::manageSources)
+    Box(
+        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding(),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Column(Modifier.widthIn(max = WideBreakpoint).fillMaxSize()) {
+            SearchControls(query, fieldFocus, selection.label(file.sources), exact,
+                onChange = { value ->
+                    query = value.take(160)
+                    if (submitted.isNotEmpty() && query.trim() != submitted) abandon()
+                },
+                onSubmit = { submit(query) }, onBack = ::back, onScope = ::openScope, onExact = { exact = it })
+            if (hasRun) {
+                key(submitted, selection) {
+                    SearchResults(model, submitted, targets, exact, local, shelf, onDetails, onRemote,
+                        onRetry = { submit(submitted) }, onMore = { submit(submitted, append = true) },
+                        onDisableExact = { exact = false }, onScope = ::openScope, onManage = ::manageSources)
                 }
+            } else {
+                SearchHistory(draft, file.searchHistory, local, targets.size, onDetails,
+                    onSearch = { submit(it) }, onRemove = { model.removeSearchHistory(it) },
+                    onClear = { model.clearSearchHistory() }, onManage = ::manageSources)
             }
         }
-        if (choosingScope) SearchScopeSheet(available, groupsBySource, selection,
-            onClose = { choosingScope = false }, onManage = ::manageSources, onApply = { next ->
-                choosingScope = false
-                if (next != selection) {
-                    selection = next
-                    // 更改范围只重查已提交的关键词，不把尚在编辑的内容发给书源。
-                    if (hasRun) submit(submitted, next.targets(groupsBySource)) else abandon()
-                }
-            })
     }
-}
-
-@Composable
-private fun searchColors() = with(MaterialTheme.colorScheme) {
-    if (isNight()) copy(primary = Color(0xFF9BC2FA), primaryContainer = Color(0xFF293A50), onPrimaryContainer = Color(0xFFA8CAFA))
-    else copy(surface = Color.White, surfaceVariant = Color(0xFFF4F5F7), onSurface = Color(0xFF30333B),
-        onSurfaceVariant = Color(0xFF7F8997), primary = Color(0xFF3279DC), onPrimary = Color.White,
-        primaryContainer = Color(0xFFF0F4FA), onPrimaryContainer = Color(0xFF6F8CAF),
-        outline = Color(0xFF979EAA), outlineVariant = Color(0xFFEEF0F3))
+    if (choosingScope) SearchScopeSheet(available, groupsBySource, selection,
+        onClose = { choosingScope = false }, onManage = ::manageSources, onApply = { next ->
+            choosingScope = false
+            if (next != selection) {
+                selection = next
+                // 更改范围只重查已提交的关键词，不把尚在编辑的内容发给书源。
+                if (hasRun) submit(submitted, next.targets(groupsBySource)) else abandon()
+            }
+        })
 }
 
 @Composable
 private fun SearchControls(
-    query: String, fieldFocus: FocusRequester, label: String, exact: Boolean,
-    onChange: (String) -> Unit, onSubmit: () -> Unit, onBack: () -> Unit, onScope: () -> Unit, onExact: (Boolean) -> Unit,
+    query: String,
+    fieldFocus: FocusRequester,
+    label: String,
+    exact: Boolean,
+    onChange: (String) -> Unit,
+    onSubmit: () -> Unit,
+    onBack: () -> Unit,
+    onScope: () -> Unit,
+    onExact: (Boolean) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    Row(Modifier.fillMaxWidth().heightIn(min = 58.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        IconAction(R.drawable.ic_design_back, "返回", onBack)
-        Text("搜索", Modifier.weight(1f), textAlign = TextAlign.Center, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
-        IconButton(onClick = onScope) { Icon(Icons.Outlined.Tune, "选择搜索范围", tint = colors.onSurface) }
+    val gutter = bodyGutter
+    TaskHeading("搜书", onBack)
+    // 提交按钮与输入框同排同高，页头只保留返回与标题。
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = gutter).padding(top = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SearchInput(
+            query,
+            "搜索书名、作者",
+            onChange,
+            Modifier.weight(1f).focusRequester(fieldFocus),
+            onSubmit,
+        )
+        PrimaryButton("搜索", onSubmit, Modifier.heightIn(min = SearchFieldMinHeight), enabled = query.isNotBlank())
     }
-    Row(Modifier.fillMaxWidth().padding(horizontal = SearchGutter).padding(top = 5.dp),
-        horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
-        SearchInput(query, "搜索书名、作者", onChange, Modifier.weight(1f).focusRequester(fieldFocus), onSubmit)
-        TextButton(onClick = onSubmit, enabled = query.isNotBlank(), modifier = Modifier.widthIn(min = 48.dp), contentPadding = PaddingValues(0.dp)) {
-            Text("搜索", fontSize = 14.sp, color = colors.primary)
-        }
-    }
-    Row(Modifier.fillMaxWidth().padding(horizontal = SearchGutter).padding(top = 4.dp).heightIn(min = 58.dp), verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f).clickable(role = Role.Button, onClick = onScope).heightIn(min = 48.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 10.dp)
+            .background(colors.surfaceVariant, RoundedCornerShape(SegmentRadius))
+            .padding(horizontal = 5.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            Modifier.weight(1f).heightIn(min = MinTouchTarget).clip(RoundedCornerShape(SegmentOptionRadius))
+                .background(colors.surface)
+                .clickable(role = Role.Button, onClickLabel = "选择搜索范围", onClick = onScope)
+                .padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Icon(Icons.Outlined.Layers, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
-            Text(label, Modifier.weight(1f, fill = false), color = if (isNight()) colors.onSurfaceVariant else Color(0xFF687484),
-                fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Icon(Icons.Default.KeyboardArrowDown, null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
+            Text(
+                label, Modifier.weight(1f, fill = false), color = colors.primary, style = CaptionStyle,
+                maxLines = 3, overflow = TextOverflow.Ellipsis,
+            )
+            Icon(Icons.Default.KeyboardArrowDown, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
         }
-        Row(Modifier.toggleable(exact, role = Role.Checkbox, onValueChange = onExact).heightIn(min = 48.dp).padding(horizontal = 4.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(exact, null, Modifier.scale(.7f), colors = CheckboxDefaults.colors(
-                uncheckedColor = if (isNight()) colors.onSurfaceVariant else Color(0xFFBDC5D0)))
-            Text("精确搜索", Modifier.padding(start = 2.dp), fontSize = 11.sp, color = if (exact) colors.primary else colors.onSurfaceVariant)
+        Row(
+            Modifier.toggleable(exact, role = Role.Checkbox, onValueChange = onExact)
+                .heightIn(min = MinTouchTarget).padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Checkbox(exact, onCheckedChange = null)
+            Text("精确搜索", Modifier.padding(start = 2.dp), style = CaptionStyle,
+                color = if (exact) colors.primary else colors.onSurfaceVariant)
         }
     }
     HorizontalDivider(color = colors.outlineVariant)
 }
 
+// 主搜索用输入法提交关键词；范围筛选使用 Done 结束本地编辑，两处共用清除操作。
 @Composable
 private fun SearchInput(value: String, hint: String, onChange: (String) -> Unit, modifier: Modifier, onSubmit: (() -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
-    val style = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface, fontSize = if (onSubmit == null) 13.sp else 14.sp)
-    BasicTextField(value, onChange, modifier.height(42.dp).background(colors.surfaceVariant, RoundedCornerShape(11.dp)),
-        textStyle = style, singleLine = true, cursorBrush = SolidColor(colors.primary),
+    val shape = RoundedCornerShape(SearchFieldRadius)
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    BasicTextField(
+        value,
+        onChange,
+        modifier.heightIn(min = SearchFieldMinHeight).background(colors.surfaceVariant, shape)
+            .border(1.dp, if (focused) colors.primary else colors.outlineVariant, shape),
+        textStyle = BodyTextStyle.copy(color = colors.onSurface),
+        singleLine = true,
+        cursorBrush = SolidColor(colors.primary),
+        interactionSource = interaction,
         keyboardOptions = KeyboardOptions(imeAction = if (onSubmit == null) ImeAction.Done else ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { onSubmit?.invoke() }),
         decorationBox = { field ->
-            Row(Modifier.fillMaxWidth().heightIn(min = 42.dp).padding(start = 13.dp, end = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-                DesignIcon(R.drawable.ic_design_search, Modifier.size(18.dp), tint = colors.outline)
-                Box(Modifier.weight(1f).padding(horizontal = 9.dp), contentAlignment = Alignment.CenterStart) {
-                    if (value.isEmpty()) Text(hint, style = style, color = colors.outline, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = SearchFieldMinHeight).padding(start = 13.dp, end = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                DesignIcon(R.drawable.ic_design_search, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+                Box(Modifier.weight(1f).padding(horizontal = 8.dp, vertical = 8.dp), contentAlignment = Alignment.CenterStart) {
+                    if (value.isEmpty()) Text(hint, style = BodyTextStyle, color = colors.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                     field()
                 }
-                if (value.isNotEmpty()) IconButton(onClick = { onChange("") }, modifier = Modifier.size(40.dp)) {
-                    DesignIcon(R.drawable.ic_design_close, Modifier.size(16.dp), "清空搜索", colors.onSurfaceVariant)
+                if (value.isNotEmpty()) {
+                    IconAction(R.drawable.ic_design_close, "清空搜索", colors.onSurfaceVariant) { onChange("") }
                 }
             }
-        })
+        },
+    )
 }
 
 @Composable
@@ -275,42 +326,38 @@ private fun SearchHistory(
     onSearch: (String) -> Unit, onRemove: (String) -> Unit, onClear: () -> Unit, onManage: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val gutter = bodyGutter
     val previous = history.filter { it.contains(draft, ignoreCase = true) }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = SearchGutter, end = SearchGutter, bottom = 22.dp)) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = gutter, end = gutter, bottom = 22.dp)) {
         if (local.isNotEmpty()) {
-            item { Text("书架与本地", Modifier.padding(top = 18.dp), color = colors.onSurface, fontSize = 15.sp, fontWeight = FontWeight.Medium) }
+            item { SectionLabel("书架与本地", Modifier.padding(top = 10.dp)) }
             localSearchRows(local, onDetails)
         }
         item {
-            Row(Modifier.fillMaxWidth().padding(top = 15.dp).heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("搜索历史", Modifier.weight(1f), color = colors.onSurface, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                if (history.isNotEmpty()) TextButton(onClick = onClear) { Text("清空", color = colors.outline, fontSize = 11.sp) }
+            Row(Modifier.fillMaxWidth().padding(top = 15.dp).heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("搜索历史", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                if (history.isNotEmpty()) TextActionButton("清空", onClear)
             }
         }
         if (previous.isEmpty()) item {
-            Text(if (draft.isEmpty()) "暂无搜索记录" else "没有匹配的历史记录", Modifier.padding(vertical = 15.dp), color = colors.outline, fontSize = 12.sp)
+            Text(if (draft.isEmpty()) "暂无搜索记录" else "没有匹配的历史记录", Modifier.padding(vertical = 15.dp),
+                color = colors.onSurfaceVariant, style = CaptionStyle)
         }
         items(previous, key = { "history:$it" }) { word ->
             Row(Modifier.fillMaxWidth().heightIn(min = 52.dp), verticalAlignment = Alignment.CenterVertically) {
-                Row(Modifier.weight(1f).clickable { onSearch(word) }.padding(vertical = 14.dp),
+                Row(Modifier.weight(1f).clickable(role = Role.Button) { onSearch(word) }.padding(vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(13.dp)) {
-                    DesignIcon(R.drawable.ic_design_clock, Modifier.size(16.dp), tint = colors.outline)
-                    Text(word, color = colors.onSurface, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    DesignIcon(R.drawable.ic_design_clock, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+                    Text(word, color = colors.onSurface, style = BodyTextStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                IconButton(onClick = { onRemove(word) }) { DesignIcon(R.drawable.ic_design_close, Modifier.size(15.dp), "删除搜索记录 $word", colors.outline) }
+                IconAction(R.drawable.ic_design_close, "删除搜索记录 $word", colors.onSurfaceVariant) { onRemove(word) }
             }
             HorizontalDivider(color = colors.outlineVariant)
         }
         item {
-            Column(Modifier.fillMaxWidth().padding(top = 20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(Modifier.size(50.dp).background(colors.surfaceVariant, CircleShape), contentAlignment = Alignment.Center) {
-                    DesignIcon(R.drawable.ic_design_search, tint = colors.onPrimaryContainer)
-                }
-                Text("从一本想读的书开始", Modifier.padding(top = 18.dp), fontSize = 14.sp, color = colors.onSurfaceVariant)
-                val help = if (sourceCount == 0) "也可以查找书架与本地书籍。" else "在 $sourceCount 个已启用书源中查找。"
-                Text("输入书名或作者，点击搜索。\n$help", Modifier.padding(top = 12.dp), textAlign = TextAlign.Center,
-                    fontSize = 11.sp, lineHeight = 21.sp, color = colors.outline)
-                if (sourceCount == 0) TextButton(onClick = onManage) { Text("管理书源") }
+            val help = if (sourceCount == 0) "也可以查找书架与本地书籍。" else "在 $sourceCount 个已启用书源中查找。"
+            EmptyState(R.drawable.ic_design_search, "从一本想读的书开始", "输入书名或作者，点击搜索。\n$help") {
+                if (sourceCount == 0) SecondaryButton("管理书源", onManage)
             }
         }
     }
@@ -335,7 +382,7 @@ private fun LazyListScope.localSearchRows(books: List<Book>, onDetails: (String)
 @Composable
 private fun SearchResults(
     model: LibraryViewModel, word: String, targets: Set<String>, exact: Boolean, local: List<Book>, shelf: List<Book>,
-    onDetails: (String) -> Unit, onRemote: (SearchHit) -> Unit, onRetry: () -> Unit, onMore: () -> Unit,
+    onDetails: (String) -> Unit, onRemote: (RemoteBook) -> Unit, onRetry: () -> Unit, onMore: () -> Unit,
     onDisableExact: () -> Unit, onScope: () -> Unit, onManage: () -> Unit,
 ) {
     val localOnly = targets.isEmpty()
@@ -348,15 +395,17 @@ private fun SearchResults(
     var versionsKey by rememberSaveable { mutableStateOf<String?>(null) }
     val colors = MaterialTheme.colorScheme
     val pending = !localOnly && model.searchPending
+    // 同名书在各来源的命中即换源候选，交给详情页。
     val paused = !localOnly && model.searchPaused
     val progress = if (localOnly) null else model.searchProgress
     val total = progress?.total ?: targets.size
     val failures = progress?.failures ?: 0
     val count = if (localOnly) local.size else results.size
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = SearchGutter, end = SearchGutter, bottom = 22.dp)) {
+    val gutter = bodyGutter
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = gutter, end = gutter, bottom = 22.dp)) {
         item {
-            SearchProgressHeader(count, progress?.done ?: 0, total, pending, paused,
-                onStop = { model.pauseSearch() }, onContinue = { model.resumeSearch() })
+            SearchProgressHeader(count, progress?.done ?: 0, total, failures, pending, paused,
+                onStop = { model.pauseSearch() }, onContinue = { model.resumeSearch() }, onRetry = onRetry)
         }
         if (count == 0) item {
             SearchEmpty(pending, paused, localOnly, exact, failures > 0 && failures == total, onDisableExact, onScope, onManage)
@@ -364,29 +413,26 @@ private fun SearchResults(
         localSearchRows(local, onDetails)
         itemsIndexed(results, key = { _, group -> "live:${group.first().bookUrl}" }) { index, versions ->
             val primary = versions.first()
-            SearchResultRow(primary, versions.size, index, saved[primary.sourceUrl to primary.bookUrl]) {
-                if (versions.size == 1) onRemote(primary) else versionsKey = primary.bookUrl
+            val inShelf = saved[primary.sourceUrl to primary.bookUrl]
+            SearchResultRow(primary, versions.size, index, inShelf) {
+                // 已在书架的书直接进现有详情页；其余进整页远程详情。
+                if (versions.size > 1) versionsKey = primary.bookUrl
+                else if (inShelf != null) onDetails(inShelf.id)
+                else onRemote(RemoteBook(primary, versions))
             }
         }
         if (local.isNotEmpty()) item {
             Column(Modifier.fillMaxWidth().padding(top = 22.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("当前范围没有可搜索的书源，以上为本地匹配。", fontSize = 11.sp, color = colors.outline)
-                TextButton(onClick = onManage) { Text("管理书源") }
+                Text("当前范围没有可搜索的书源，以上为本地匹配。", style = CaptionStyle,
+                    color = colors.onSurfaceVariant, textAlign = TextAlign.Center)
+                TextActionButton("管理书源", onManage)
             }
         }
         if (paused && count > 0) item {
-            Text("搜索已停止，已找到的结果会保留。", Modifier.fillMaxWidth().padding(top = 18.dp)
-                .background(colors.surfaceVariant, RoundedCornerShape(7.dp)).padding(13.dp),
-                textAlign = TextAlign.Center, fontSize = 11.sp, color = colors.onSurfaceVariant)
-        }
-        if (failures > 0) item {
-            Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("$failures 个书源搜索失败", Modifier.weight(1f), color = colors.onSurfaceVariant, fontSize = 12.sp)
-                if (!pending && !paused) TextButton(onClick = onRetry) { Text("重新搜索") }
-            }
+            Notice("搜索已停止，已找到的结果会保留。", Modifier.padding(top = 18.dp))
         }
         if (results.isNotEmpty() && !pending && !paused) item {
-            TextButton(onClick = onMore, enabled = !model.busy, modifier = Modifier.fillMaxWidth()) { Text("加载更多") }
+            TextActionButton("加载更多", onMore, Modifier.fillMaxWidth(), enabled = !model.busy)
         }
     }
     val versions = results.find { it.first().bookUrl == versionsKey }
@@ -398,7 +444,8 @@ private fun SearchResults(
                 items(versions, key = { it.sourceUrl + "\n" + it.bookUrl }) { candidate ->
                     DesignRow(R.drawable.ic_design_source, candidate.sourceName, candidate.latestChapter) {
                         versionsKey = null
-                        onRemote(candidate)
+                        val inShelf = saved[candidate.sourceUrl to candidate.bookUrl]
+                        if (inShelf != null) onDetails(inShelf.id) else onRemote(RemoteBook(candidate, versions))
                     }
                 }
             }
@@ -408,26 +455,29 @@ private fun SearchResults(
 }
 
 @Composable
-private fun SearchProgressHeader(count: Int, done: Int, total: Int, pending: Boolean, paused: Boolean, onStop: () -> Unit, onContinue: () -> Unit) {
+private fun SearchProgressHeader(
+    count: Int, done: Int, total: Int, failures: Int, pending: Boolean, paused: Boolean,
+    onStop: () -> Unit, onContinue: () -> Unit, onRetry: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth().heightIn(min = 54.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(buildAnnotatedString {
             withStyle(SpanStyle(color = colors.onSurface, fontSize = 14.sp, fontWeight = FontWeight.Medium)) { append("$count") }
             append(" 本书")
-            withStyle(SpanStyle(color = colors.outline, fontSize = 10.sp)) {
-                append(if (total == 0) " · 书架与本地" else " · 已搜索 $done/$total 个源")
-            }
-        }, Modifier.weight(1f), color = colors.onSurfaceVariant, fontSize = 11.sp, lineHeight = 20.sp)
-        if (pending || paused) {
-            TextButton(onClick = if (pending) onStop else onContinue, modifier = Modifier.widthIn(min = 48.dp), contentPadding = PaddingValues(0.dp)) {
-                Text(if (pending) "停止" else "继续", fontSize = 11.sp, color = colors.outline)
-            }
-        } else Text(if (total == 0) "仅搜索本地" else "搜索完成", color = colors.outline, fontSize = 10.sp)
+            append(if (total == 0) " · 书架与本地" else " · 已搜索 $done/$total 个源")
+            // 失败数与进度同排，不再单独占一行。
+            if (failures > 0) withStyle(SpanStyle(color = colors.error)) { append(" · $failures 个源失败") }
+        }, Modifier.weight(1f), color = colors.onSurfaceVariant, style = CaptionStyle, maxLines = 2)
+        when {
+            pending -> TextActionButton("停止", onStop)
+            paused -> TextActionButton("继续", onContinue)
+            failures > 0 -> TextActionButton("重新搜索", onRetry)
+            else -> Text(if (total == 0) "仅搜索本地" else "搜索完成", color = colors.onSurfaceVariant, style = CaptionStyle)
+        }
     }
     if (pending) LinearProgressIndicator(progress = { done.toFloat() / total.coerceAtLeast(1) },
         modifier = Modifier.fillMaxWidth().height(2.dp).clip(CircleShape),
-        color = if (isNight()) colors.primary else Color(0xFF7EAFEA), trackColor = colors.primaryContainer,
-        gapSize = 0.dp, drawStopIndicator = {})
+        color = colors.primary, trackColor = colors.primaryContainer, gapSize = 0.dp, drawStopIndicator = {})
 }
 
 @Composable
@@ -435,7 +485,6 @@ private fun SearchEmpty(
     pending: Boolean, paused: Boolean, localOnly: Boolean, exact: Boolean, failed: Boolean,
     onDisableExact: () -> Unit, onScope: () -> Unit, onManage: () -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
     val (title, help) = when {
         pending -> "正在查找这本书" to "已返回的结果会陆续显示在这里。"
         paused -> "搜索已停止" to "点击继续，查找剩余书源。"
@@ -444,30 +493,22 @@ private fun SearchEmpty(
         exact -> "没有完全匹配的书名或作者" to "试试关闭精确搜索，扩大匹配范围。"
         else -> "没有找到相关书籍" to "可以换个关键词，或调整书源范围。"
     }
-    Column(Modifier.fillMaxWidth().padding(top = 47.dp, bottom = 27.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        DesignIcon(if (pending) R.drawable.ic_design_search else R.drawable.ic_design_book, Modifier.size(34.dp), tint = colors.onPrimaryContainer)
-        Text(title, Modifier.padding(top = 22.dp), fontSize = 16.sp, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center, color = colors.onSurface)
-        Text(help, Modifier.padding(top = 14.dp, bottom = 25.dp), fontSize = 12.sp, color = colors.onSurfaceVariant, textAlign = TextAlign.Center)
+    EmptyState(R.drawable.ic_design_search, title, help) {
         when {
             pending || paused || failed -> Unit
-            localOnly -> OutlinedButton(onClick = onManage) { Text("管理书源") }
-            exact -> OutlinedButton(onClick = onDisableExact) { Text("关闭精确搜索") }
-            else -> OutlinedButton(onClick = onScope) { Text("调整搜索范围") }
+            localOnly -> SecondaryButton("管理书源", onManage)
+            exact -> SecondaryButton("关闭精确搜索", onDisableExact)
+            else -> SecondaryButton("调整搜索范围", onScope)
         }
     }
 }
 
-private val resultCovers = listOf(
-    Color(0xFFD9E5E0) to Color(0xFF29483E), Color(0xFFE9DDD0) to Color(0xFF6B4537),
-    Color(0xFFDDE6EF) to Color(0xFF314B65), Color(0xFFE3E6D1) to Color(0xFF49543B),
-    Color(0xFF364C62) to Color(0xFFF4EFE3), Color(0xFFDDD9D2) to Color(0xFF414944),
-)
-
-// Read Pilot 的搜索缩略图与书架封面不同；滚动结果列表不额外请求第三方图片。
+// 搜索列表用排版书封和已有缓存，滚动时无需请求第三方图片。
 @Composable
 private fun SearchCover(hit: SearchHit, index: Int) {
-    val (paper, ink) = resultCovers[index % resultCovers.size]
-    Box(Modifier.size(72.dp, 101.dp).clip(RoundedCornerShape(6.dp)).background(paper)) {
+    val tones = MaterialTheme.designColors.coverTones
+    val (paper, ink) = tones[index % tones.size]
+    Box(Modifier.size(59.dp, 86.dp).clip(RoundedCornerShape(6.dp)).background(paper)) {
         Canvas(Modifier.fillMaxSize()) {
             val line = ink.copy(alpha = .15f)
             val stroke = Stroke(1.dp.toPx())
@@ -485,8 +526,8 @@ private fun SearchCover(hit: SearchHit, index: Int) {
                 drawPath(curve, line, style = stroke)
             }
         }
-        Column(Modifier.padding(start = 9.dp, end = 7.dp, top = 12.dp).clearAndSetSemantics {}) {
-            Text(hit.name, fontSize = 11.5.sp, lineHeight = 16.7.sp, letterSpacing = 2.sp,
+        Column(Modifier.padding(start = 8.dp, end = 7.dp, top = 10.dp).clearAndSetSemantics {}) {
+            Text(hit.name, fontSize = 11.5.sp, lineHeight = 16.7.sp, letterSpacing = 1.sp,
                 color = ink, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
             Text(hit.author, Modifier.padding(top = 4.dp), fontSize = 9.sp, lineHeight = 14.sp,
                 color = ink.copy(alpha = .9f), maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -497,36 +538,40 @@ private fun SearchCover(hit: SearchHit, index: Int) {
 @Composable
 private fun SearchResultRow(hit: SearchHit, sourceCount: Int, index: Int, saved: Book?, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 19.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+    Row(
+        Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick).padding(vertical = 17.dp),
+        horizontalArrangement = Arrangement.spacedBy(15.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Box {
             if (saved != null && saved.coverRevision != 0L) {
-                BookCover(saved, Modifier.width(72.dp).clip(RoundedCornerShape(6.dp)), aspectRatio = 72f / 101f)
+                BookCover(saved, Modifier.width(59.dp), aspectRatio = 59f / 86f)
             } else SearchCover(hit, index)
             if (saved != null) Icon(Icons.Default.Check, "已在书架", Modifier.align(Alignment.TopEnd).offset(4.dp, (-5).dp)
-                .size(18.dp).border(2.dp, colors.surface, CircleShape).background(colors.primary, CircleShape).padding(4.dp), tint = colors.onPrimary)
+                .size(18.dp).border(2.dp, colors.background, CircleShape).background(colors.primary, CircleShape).padding(4.dp), tint = colors.onPrimary)
         }
         Column(Modifier.weight(1f)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(hit.name, Modifier.weight(1f), color = colors.onSurface, fontSize = 15.sp, lineHeight = 23.sp,
-                    fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (sourceCount > 1) Text("$sourceCount 个源", Modifier.background(colors.primaryContainer, RoundedCornerShape(4.dp))
-                    .padding(horizontal = 6.dp, vertical = 3.dp), color = colors.onPrimaryContainer, fontSize = 10.sp, lineHeight = 17.sp)
+                Text(hit.name, Modifier.weight(1f), color = colors.onSurface, style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (sourceCount > 1) DesignBadge("$sourceCount 个源")
             }
             Spacer(Modifier.height(7.dp))
-            if (hit.author.isNotBlank()) Text(hit.author, color = colors.onSurfaceVariant, fontSize = 12.sp, lineHeight = 20.sp,
+            if (hit.author.isNotBlank()) Text(hit.author, color = colors.onSurfaceVariant, style = CaptionStyle,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (hit.latestChapter.isNotBlank()) Text("最新：${hit.latestChapter}", Modifier.padding(top = 2.dp),
-                color = colors.outline, fontSize = 11.sp, lineHeight = 19.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                color = colors.onSurfaceVariant, style = CaptionStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(hit.intro.trim().ifBlank { "暂无简介" }, Modifier.padding(top = 9.dp), color = colors.onSurfaceVariant,
-                fontSize = 12.sp, lineHeight = 22.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                style = CaptionStyle, maxLines = 2, overflow = TextOverflow.Ellipsis)
             FlowRow(Modifier.padding(top = 9.dp), horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 val tags = listOf(hit.category.trim().ifEmpty { "网络" }, hit.wordCount.trim(), saved?.updatedAt.orEmpty(),
                     saved?.chapters?.size?.takeIf { it > 0 }?.let { "$it 章" }.orEmpty()).filter { it.isNotEmpty() }.distinct()
-                for (tag in tags) Text(tag, Modifier.border(1.dp, colors.outlineVariant, RoundedCornerShape(4.dp))
-                    .padding(horizontal = 6.dp, vertical = 3.dp), fontSize = 10.sp, lineHeight = 16.sp,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, color = colors.outline)
+                for (tag in tags) Text(tag, Modifier.border(1.dp, colors.outlineVariant, RoundedCornerShape(BadgeRadius))
+                    .padding(horizontal = 6.dp, vertical = 3.dp), style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant)
             }
         }
+        DesignIcon(R.drawable.ic_design_chevron_right, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
     }
     HorizontalDivider(color = colors.outlineVariant)
 }
@@ -565,25 +610,37 @@ private fun SearchScopeSheet(
         selected = if (next.isEmpty()) SearchSelection() else SearchSelection(bySource, next)
     }
     val colors = MaterialTheme.colorScheme
-    ModalBottomSheet(onDismissRequest = onClose, containerColor = colors.surface, dragHandle = null,
-        sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))) {
-        Column(Modifier.fillMaxWidth().fillMaxHeight(.86f).padding(horizontal = SearchGutter)) {
+    val gutter = bodyGutter
+    ModalBottomSheet(
+        onDismissRequest = onClose,
+        containerColor = colors.surface,
+        contentColor = colors.onSurface,
+        shape = RoundedCornerShape(topStart = SheetRadius, topEnd = SheetRadius),
+        scrimColor = colors.scrim,
+        dragHandle = null,
+        sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
+    ) {
+        Column(Modifier.fillMaxWidth().fillMaxHeight(.86f).padding(horizontal = gutter)) {
             Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                IconAction(R.drawable.ic_design_close, "取消范围选择", onClose)
-                Text("搜索范围", Modifier.weight(1f), textAlign = TextAlign.Center, fontSize = 17.sp, fontWeight = FontWeight.Medium)
-                TextButton(onClick = { onApply(selected) }, modifier = Modifier.widthIn(min = 48.dp), contentPadding = PaddingValues(0.dp)) { Text("完成") }
+                IconAction(R.drawable.ic_design_close, "取消范围选择", colors.onSurfaceVariant, onClose)
+                Text("搜索范围", Modifier.weight(1f), textAlign = TextAlign.Center, style = SheetTitleStyle,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                TextActionButton("完成", { onApply(selected) }, Modifier.widthIn(min = MinTouchTarget))
             }
             SearchInput(query, "筛选分组或书源", { query = it.take(100) }, Modifier.fillMaxWidth())
             LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                 item {
                     SearchScopeOption("全部书源", "${sources.size} 个已启用", selected.values.isEmpty()) { selected = SearchSelection() }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        for (tab in listOf(false, true)) TextButton(onClick = { bySource = tab },
-                            modifier = Modifier.background(if (bySource == tab) colors.primaryContainer else Color.Transparent, CircleShape)) {
-                            Text(if (tab) "书源" else "分组", fontSize = 12.sp, color = if (bySource == tab) colors.primary else colors.onSurfaceVariant)
-                        }
-                        if (filtered.isNotEmpty()) TextButton(onClick = { selected = SearchSelection(true, checked + filtered.map { it.url }) }) {
-                            Text("选择筛选结果", fontSize = 12.sp)
+                    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalAlignment = Alignment.End) {
+                        SegmentedChoice(
+                            options = listOf(false, true),
+                            selected = bySource,
+                            label = { if (it) "书源" else "分组" },
+                            onSelect = { bySource = it },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (filtered.isNotEmpty()) {
+                            TextActionButton("选择筛选结果", { selected = SearchSelection(true, checked + filtered.map { it.url }) })
                         }
                     }
                 }
@@ -597,12 +654,13 @@ private fun SearchScopeSheet(
                     }
                 }
                 if (if (bySource) filtered.isEmpty() else groups.isEmpty()) item {
-                    Text("没有符合条件的书源或分组", Modifier.padding(vertical = 22.dp), fontSize = 12.sp, color = colors.onSurfaceVariant)
+                    Text("没有符合条件的书源或分组", Modifier.padding(vertical = 22.dp), style = CaptionStyle, color = colors.onSurfaceVariant)
                 }
             }
             Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("可多选分组或书源，点击完成后生效。", color = colors.onSurfaceVariant, fontSize = 11.sp, textAlign = TextAlign.Center)
-                TextButton(onClick = onManage) { Text("管理书源", fontSize = 12.sp) }
+                Text("可多选分组或书源，点击完成后生效。", style = CaptionStyle,
+                    color = colors.onSurfaceVariant, textAlign = TextAlign.Center)
+                TextActionButton("管理书源", onManage)
             }
         }
     }
@@ -614,8 +672,10 @@ private fun SearchScopeOption(title: String, subtitle: String, checked: Boolean,
     Row(Modifier.fillMaxWidth().toggleable(checked, role = Role.Checkbox) { onToggle() }.heightIn(min = 67.dp).padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(18.dp)) {
         Column(Modifier.weight(1f)) {
-            Text(title, color = if (checked) colors.primary else colors.onSurface, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(subtitle, color = colors.outline, fontSize = 10.sp, lineHeight = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(title, color = if (checked) colors.primary else colors.onSurface, style = BodyTextStyle,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(subtitle, color = colors.onSurfaceVariant, style = CaptionStyle,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Checkbox(checked, null)
     }
@@ -650,56 +710,244 @@ internal fun mergeSearchHits(hits: List<SearchHit>, keyword: String): List<List<
     }.thenByDescending { it.size })
 }
 
+/**
+ * 搜索与发现结果的整页详情。先用搜索结果渲染封面和简介，目录只在需要时加载；
+ * 加入书架后交给 [onOpen]（章为 null 时进入书架详情，否则从该章及段落位置开始阅读）。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun RemoteBookDialog(hit: SearchHit, model: LibraryViewModel, onDismiss: () -> Unit, onOpen: (Book, Int?) -> Unit) {
+internal fun RemoteBookPage(
+    target: RemoteBook, model: LibraryViewModel, onBack: () -> Unit,
+    onOpen: (Book, Int?, Int, Int) -> Unit,
+) {
     val scope = rememberCoroutineScope()
-    var loaded by remember(hit) { mutableStateOf<Book?>(null) }
-    var busy by remember(hit) { mutableStateOf(false) }
-    var error by remember(hit) { mutableStateOf("") }
-    fun request(save: Boolean, index: Int? = null) {
+    val colors = MaterialTheme.colorScheme
+    // 换源只替换当前来源，页面身份不变；加载状态按目标重置。
+    var active by remember(target) { mutableStateOf(target.hit) }
+    var loaded by remember(target) { mutableStateOf<Book?>(null) }
+    var busy by remember(target) { mutableStateOf(false) }
+    var error by remember(target) { mutableStateOf("") }
+    var catalogOpen by remember(target) { mutableStateOf(false) }
+    var sourcesOpen by remember(target) { mutableStateOf(false) }
+    val alternatives = remember(active, target.candidates) {
+        target.candidates.filter { it.sourceUrl != active.sourceUrl }.distinctBy { it.sourceUrl }
+    }
+    // 搜索结果的字段足够先画封面和简介；目录加载完成后再换成书源详情页返回的书目。
+    val preview = remember(active) {
+        Book(
+            id = "search:${active.sourceUrl}:${active.bookUrl}", title = active.name, author = active.author,
+            description = active.intro, category = active.category.ifBlank { "文学" }, sourceLabel = active.sourceName,
+            sourceId = active.sourceUrl, url = active.bookUrl, latestChapter = active.latestChapter, wordCount = active.wordCount,
+        )
+    }
+    val book = loaded ?: preview
+    val chapterCount = loaded?.let { it.tocCount.takeIf { count -> count > 0 } ?: it.chapters.size }
+    val snapshot by model.library.collectAsStateWithLifecycle()
+    // 同一来源的同一本书可能已在书架，甚至只是移出书架；继续阅读要沿用它的阅读位置。
+    val existing = remember(snapshot.file.books, active) {
+        snapshot.file.books.firstOrNull { it.sourceId == active.sourceUrl && it.url == active.bookUrl }
+    }
+    val hasProgress = existing?.let {
+        it.lastOpenedAt != null || it.chapterIndex > 0 || it.paragraphIndex > 0 || it.characterOffset > 0
+    } == true
+
+    fun save() {
         if (busy) return
         error = ""
         busy = true
         scope.launch {
             try {
-                val book = loaded ?: model.previewRemote(hit).also { loaded = it }
-                if (save) {
-                    val saved = model.addRemote(book)
-                    val at = index?.let { i -> saved.chapters.indexOfFirst { it.id == book.chapters[i].id }.takeIf { it >= 0 } }
-                    onOpen(saved, at)
-                }
+                val detail = loaded ?: model.previewRemote(active).also { loaded = it }
+                onOpen(model.addRemote(detail), null, 0, 0)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) { error = failure.message ?: "目录暂时不可用，请重试。" }
             finally { busy = false }
         }
     }
-    val book = loaded
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(book?.title ?: hit.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(listOf(book?.author ?: hit.author, hit.sourceName).filter(String::isNotBlank).joinToString(" · "))
-                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
-                if (book == null) {
-                    if (hit.intro.isNotBlank()) Text(hit.intro, maxLines = 6, overflow = TextOverflow.Ellipsis)
-                    if (hit.latestChapter.isNotBlank()) Text(hit.latestChapter, style = MaterialTheme.typography.bodySmall)
-                    TextButton(onClick = { request(false) }, enabled = !busy) { Text("仅预览目录") }
-                } else {
-                    Text("共 ${book.chapters.size} 章 · 选章后加入书架并阅读", style = MaterialTheme.typography.bodySmall)
-                    LazyColumn(Modifier.heightIn(max = 310.dp)) {
-                        items(book.chapters.size) { i ->
-                            val row = book.chapters[i]
-                            TextButton(onClick = { request(true, i) }, enabled = !busy && !row.volume && !row.locked) {
-                                Text(row.catalogLabel, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
+
+    fun read(index: Int?) {
+        if (busy) return
+        error = ""
+        busy = true
+        scope.launch {
+            try {
+                val detail = loaded ?: model.previewRemote(active).also { loaded = it }
+                // 未指定章节时优先回到上次阅读位置；否则从第一个可读章节开始，跳过卷标和未购付费章。
+                val prior = existing.takeIf { index == null && hasProgress }
+                val picked = index
+                    ?: prior?.chapterIndex?.takeIf { i ->
+                        detail.chapters.getOrNull(i)?.let { !it.volume && !it.locked } == true
                     }
+                    ?: detail.chapters.indexOfFirst { !it.volume && !it.locked }
+                if (picked < 0 || detail.chapters.getOrNull(picked)?.let { it.volume || it.locked } == true) {
+                    error = "这本书没有可读目录。"
+                    // 当前来源没有可读目录时，直接给出其它来源，省去用户再找入口。
+                    if (alternatives.isNotEmpty()) sourcesOpen = true
+                } else {
+                    val saved = model.addRemote(detail)
+                    val at = saved.chapters.indexOfFirst { it.id == detail.chapters[picked].id }.takeIf { it >= 0 }
+                    val resume = prior?.takeIf { it.chapterIndex == picked }
+                    onOpen(saved, at, resume?.paragraphIndex ?: 0, resume?.characterOffset ?: 0)
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: Exception) {
+                error = failure.message ?: "目录暂时不可用，请重试。"
+                if (alternatives.isNotEmpty()) sourcesOpen = true
+            } finally { busy = false }
+        }
+    }
+
+    fun openCatalog() {
+        if (loaded != null) {
+            catalogOpen = true
+            return
+        }
+        if (busy) return
+        error = ""
+        busy = true
+        scope.launch {
+            try {
+                loaded = model.previewRemote(active)
+                catalogOpen = true
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: Exception) { error = failure.message ?: "目录暂时不可用，请重试。" }
+            finally { busy = false }
+        }
+    }
+
+    /** 切换到另一个来源并立即试读目录，让用户看到这个来源是否可用。 */
+    fun switchTo(candidate: SearchHit) {
+        if (busy) return
+        sourcesOpen = false
+        active = candidate
+        loaded = null
+        error = ""
+        busy = true
+        scope.launch {
+            try {
+                loaded = model.previewRemote(candidate)
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: Exception) { error = failure.message ?: "这个来源暂时不可用。" }
+            finally { busy = false }
+        }
+    }
+
+    BackHandler(onBack = onBack)
+    TaskPage(
+        title = "书籍详情",
+        onBack = onBack,
+        bottomBar = {
+            Column(Modifier.fillMaxWidth()) {
+                HorizontalDivider(color = colors.outlineVariant)
+                Row(
+                    Modifier.fillMaxWidth().background(colors.surface)
+                        .padding(start = bodyGutter, end = bodyGutter, top = 14.dp, bottom = 25.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    SecondaryButton(
+                        if (existing?.inShelf == true) "已在书架" else "加入书架",
+                        { save() }, Modifier.weight(1f),
+                        enabled = !busy && existing?.inShelf != true,
+                    )
+                    PrimaryButton(
+                        if (busy) "正在加载…" else if (hasProgress) "继续阅读" else "开始阅读",
+                        { read(null) }, Modifier.weight(1.1f), enabled = !busy,
+                    )
+                    SecondaryButton("换源", { sourcesOpen = true }, Modifier.weight(0.8f), enabled = !busy)
                 }
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
-        confirmButton = { TextButton(onClick = { request(true) }, enabled = !busy) { Text(if (book == null) "获取目录并加入书架" else "加入书架") } },
-    )
+    ) {
+        PageColumn {
+            BusyBar(busy)
+            Row(
+                Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(22.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BookCover(book, Modifier.width(112.dp), aspectRatio = 112f / 164f)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(book.title, style = MaterialTheme.typography.headlineMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    if (book.author.isNotBlank()) Text(book.author, color = colors.onSurfaceVariant)
+                    Text(
+                        listOf(active.sourceName, active.category, active.wordCount).filter(String::isNotBlank).joinToString(" · "),
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    )
+                    if (active.latestChapter.isNotBlank()) {
+                        Text("最新：${active.latestChapter}", style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+            HorizontalDivider(color = colors.outlineVariant)
+            Row(Modifier.fillMaxWidth().padding(vertical = 18.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                DetailMetric(chapterCount?.toString() ?: "待加载", "在线目录", Modifier.weight(1f))
+                DetailMetric(
+                    when {
+                        existing == null -> "0%"
+                        existing.finished -> "已读完"
+                        hasProgress -> "第 ${existing.chapterIndex + 1} 章"
+                        else -> "0%"
+                    },
+                    "阅读进度", Modifier.weight(1f),
+                )
+                DetailMetric(if (loaded == null) "待加载" else "未缓存", "正文状态", Modifier.weight(1f))
+            }
+            HorizontalDivider(color = colors.outlineVariant)
+            if (error.isNotBlank()) Notice(error, tone = StatusTone.Bad, icon = Icons.Outlined.ErrorOutline)
+            SectionLabel("关于这本书")
+            Text(
+                active.intro.ifBlank { loaded?.description.orEmpty() }.ifBlank { "暂无简介。" },
+                style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
+            )
+            GroupCard {
+                GroupRow(
+                    R.drawable.ic_design_list, "目录",
+                    if (loaded == null) "加载在线目录" else "${chapterCount ?: 0} 章 · 选章后加入书架并阅读",
+                    showDivider = true, onClick = ::openCatalog,
+                )
+                GroupRow(R.drawable.ic_design_source, "当前书源", active.sourceName)
+            }
+            Notice(
+                when {
+                    existing?.inShelf == true && hasProgress -> "已在书架，继续阅读会从上次的位置开始。"
+                    existing?.inShelf == true -> "这本书已在书架，可以随时继续阅读。"
+                    hasProgress -> "这本书的阅读记录还在，加入书架后会保留；继续阅读从上次的位置开始。"
+                    else -> "这本书还没有加入书架。加入后会出现在书架里，阅读位置和笔记随时可以找回。"
+                }
+            )
+        }
+    }
+    val detail = loaded
+    if (catalogOpen && detail != null) {
+        CatalogDialog(detail, onDismiss = { catalogOpen = false }, onSelect = { index ->
+            catalogOpen = false
+            read(index)
+        })
+    }
+    if (sourcesOpen) {
+        ModalBottomSheet(
+            onDismissRequest = { sourcesOpen = false },
+            sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
+            shape = RoundedCornerShape(topStart = SheetRadius, topEnd = SheetRadius),
+            containerColor = colors.surface,
+            scrimColor = MaterialTheme.designColors.scrim,
+            dragHandle = null,
+        ) {
+            SheetFrame("换源", onClose = { sourcesOpen = false }) {
+                Text("当前书源：${active.sourceName}", style = CaptionStyle, color = colors.onSurfaceVariant)
+                if (alternatives.isEmpty()) {
+                    Notice("这次搜索没有其它书源。可以在书源管理里添加或启用更多来源后再试。")
+                } else {
+                    alternatives.forEach { candidate ->
+                        DesignRow(
+                            R.drawable.ic_design_source, candidate.sourceName,
+                            candidate.latestChapter.ifBlank { "同名书 · 切换后立即试读目录" },
+                        ) { switchTo(candidate) }
+                    }
+                }
+            }
+        }
+    }
 }

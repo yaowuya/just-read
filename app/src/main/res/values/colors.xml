@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="brand">#565852</color>
-    <color name="window">#F7F6F2</color>
+    <!-- brand：品牌方图背景蓝，取设计包 app-icon-1024.png 非纸页像素各通道的中位数；更换方图时同步重取。 -->
+    <color name="brand">#1086FD</color>
+    <!-- window：设计包白天主背景 -->
+    <color name="window">#FFFFFF</color>
 </resources>

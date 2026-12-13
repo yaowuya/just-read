@@ -34,7 +34,7 @@ import app.justread.domain.ActivityEntry
 import app.justread.domain.Book
 import app.justread.domain.LibraryFile
 import app.justread.ui.LibraryViewModel
-import app.justread.ui.theme.PageGutter
+import app.justread.ui.theme.bodyGutter
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -109,7 +109,7 @@ internal fun HistoryPage(model: LibraryViewModel, onBack: () -> Unit, onOpen: (B
     ) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = PageGutter, vertical = 12.dp),
+            contentPadding = PaddingValues(horizontal = bodyGutter, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (model.busy) item { BusyBar(true) }

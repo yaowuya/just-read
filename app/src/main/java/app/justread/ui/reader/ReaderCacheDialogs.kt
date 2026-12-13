@@ -15,6 +15,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -38,8 +39,10 @@ import app.justread.ui.LibraryViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
+/** 选择并缓存后续章节，配色沿用阅读纸色对应的弹层主题。 */
 @Composable
-internal fun CacheRangeDialog(model: LibraryViewModel, book: Book, chapter: Int, tones: ReaderTones, close: () -> Unit) {
+internal fun CacheRangeDialog(model: LibraryViewModel, book: Book, chapter: Int, tones: ReaderTones, close: () -> Unit) = ReaderSheetTheme(tones.key) {
+    val colors = MaterialTheme.colorScheme
     val entry = remember { book }
     val remaining = entry.chapters.size - chapter
     var count by remember { mutableIntStateOf(minOf(10, remaining)) }
@@ -72,7 +75,7 @@ internal fun CacheRangeDialog(model: LibraryViewModel, book: Book, chapter: Int,
     }
     AlertDialog(
         onDismissRequest = { if (running) stopping = true else close() },
-        containerColor = tones.panel, titleContentColor = tones.ink, textContentColor = tones.muted,
+        containerColor = colors.surface, titleContentColor = colors.onSurface, textContentColor = colors.onSurfaceVariant,
         title = { Text("缓存章节") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -88,23 +91,25 @@ internal fun CacheRangeDialog(model: LibraryViewModel, book: Book, chapter: Int,
                 }
                 Text("确认后顺序下载，停止只影响还未开始的章节。")
                 progress?.let { p ->
-                    LinearProgressIndicator(progress = { p.completed.toFloat() / p.total }, modifier = Modifier.fillMaxWidth(), color = tones.ink)
+                    LinearProgressIndicator(progress = { p.completed.toFloat() / p.total }, modifier = Modifier.fillMaxWidth(), color = colors.primary)
                     Text("${p.completed} / ${p.total} 章 · 新增 ${p.downloaded} · 已缓存 ${p.cached}\n跳过 ${p.skipped} · 失败 ${p.failed}")
                 }
-                if (result.isNotEmpty()) Text(result, color = tones.ink)
+                if (result.isNotEmpty()) Text(result, color = colors.onSurface)
             }
         },
         confirmButton = {
             if (running) TextButton(enabled = !stopping, onClick = { stopping = true }) {
-                Text(if (stopping) "正在停止…" else "停止缓存", color = tones.ink)
-            } else TextButton(enabled = count > 0, onClick = ::start) { Text("开始缓存", color = tones.ink) }
+                Text(if (stopping) "正在停止…" else "停止缓存")
+            } else TextButton(enabled = count > 0, onClick = ::start) { Text("开始缓存") }
         },
-        dismissButton = { if (!running) TextButton(onClick = close) { Text("关闭", color = tones.muted) } },
+        dismissButton = { if (!running) TextButton(onClick = close) { Text("关闭", color = colors.onSurfaceVariant) } },
     )
 }
 
+/** 确认可清理的缓存章节，配色沿用阅读纸色对应的弹层主题。 */
 @Composable
-internal fun CacheCleanupDialog(model: LibraryViewModel, book: Book, chapter: Int, tones: ReaderTones, close: () -> Unit) {
+internal fun CacheCleanupDialog(model: LibraryViewModel, book: Book, chapter: Int, tones: ReaderTones, close: () -> Unit) = ReaderSheetTheme(tones.key) {
+    val colors = MaterialTheme.colorScheme
     val entry = remember { book }
     val snapshot by model.library.collectAsStateWithLifecycle()
     val file = snapshot.file
@@ -145,7 +150,7 @@ internal fun CacheCleanupDialog(model: LibraryViewModel, book: Book, chapter: In
         if (confirming) confirming = false else close()
     }
     AlertDialog(
-        onDismissRequest = ::dismiss, containerColor = tones.panel, titleContentColor = tones.ink, textContentColor = tones.muted,
+        onDismissRequest = ::dismiss, containerColor = colors.surface, titleContentColor = colors.onSurface, textContentColor = colors.onSurfaceVariant,
         title = { Text(if (confirming) "清理 ${selected.size} 章缓存？" else "清理章节缓存") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -153,7 +158,7 @@ internal fun CacheCleanupDialog(model: LibraryViewModel, book: Book, chapter: In
                     Text("将删除选中章节的本地正文。如果书源失效，可能无法重新下载。阅读位置和笔记会保留。")
                 } else {
                     Text("可清理 ${choices.size} 章 · 已选 ${selected.size} / ${ChapterCache.MAX_CLEAR}\n保留当前章、书签、笔记、标注及付费章节。")
-                    if (message.isNotEmpty()) Text(message, color = tones.ink)
+                    if (message.isNotEmpty()) Text(message, color = colors.onSurface)
                     LazyColumn(Modifier.heightIn(max = 300.dp)) {
                         items(choices, key = { it }) { index ->
                             val checked = index in selected
@@ -167,7 +172,7 @@ internal fun CacheCleanupDialog(model: LibraryViewModel, book: Book, chapter: In
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 Checkbox(checked, onCheckedChange = null, enabled = enabled)
-                                Text(book.chapters[index].title, color = if (enabled) tones.ink else tones.muted)
+                                Text(book.chapters[index].title, color = if (enabled) colors.onSurface else colors.onSurfaceVariant)
                             }
                         }
                     }
@@ -176,9 +181,9 @@ internal fun CacheCleanupDialog(model: LibraryViewModel, book: Book, chapter: In
         },
         confirmButton = {
             TextButton(enabled = !busy && selected.isNotEmpty(), onClick = { if (confirming) clear() else confirming = true }) {
-                Text(if (busy) "清理中…" else if (confirming) "确认清理" else "清理所选", color = tones.ink)
+                Text(if (busy) "清理中…" else if (confirming) "确认清理" else "清理所选")
             }
         },
-        dismissButton = { TextButton(onClick = ::dismiss, enabled = !busy) { Text(if (confirming) "取消" else "关闭", color = tones.muted) } },
+        dismissButton = { TextButton(onClick = ::dismiss, enabled = !busy) { Text(if (confirming) "取消" else "关闭", color = colors.onSurfaceVariant) } },
     )
 }

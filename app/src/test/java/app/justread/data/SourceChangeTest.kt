@@ -46,6 +46,21 @@ class SourceChangeTest {
         } catch (_: CancellationException) { Unit }
     }
 
+    @Test fun candidatesAreReportedBeforeRemainingSourcesFinish() = runBlocking {
+        val seen = mutableListOf<List<Candidate>>()
+        var reportedBeforeNextSource = false
+        planSourceChanges(listOf(old), listOf(two, three), ChangeSourceSettings(),
+            search = { source, _ ->
+                if (source == three) reportedBeforeNextSource = seen.any { it.isNotEmpty() }
+                listOf(hit(source))
+            },
+            load = { source, _ -> candidate(source) },
+            single = true,
+            onPreview = { seen += it.candidates })
+        assertTrue(reportedBeforeNextSource)
+        assertEquals(listOf(two, three), seen.last().map { it.source })
+    }
+
     @Test fun migrationPreservesUserFieldsAndRemapsOnlyMatchingBookmarks() {
         val to = candidate(two)
         val note = Note("n", old.id, 1, 1, "春天", createdAt = 9, chapterId = "bb", sourceId = old.sourceId,

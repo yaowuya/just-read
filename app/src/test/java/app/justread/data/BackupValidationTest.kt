@@ -114,7 +114,9 @@ class BackupValidationTest {
             marks = listOf(mark), presets = listOf(preset), textRules = listOf(rule), activities = listOf(activity),
             noteDrafts = mapOf("edit|n" to "草稿"), appearance = "white",
         )
-        assertEquals(extended, BackupCodec.decode(BackupCodec.encode(extended, null), null))
+        // 旧备份里的 white 仍可读；编码器给带外观的载荷补上版本号后，white 不再能写出。
+        assertEquals(extended, BackupCodec.decode(bytes(BackupEnvelope(payload = extended)), null))
+        assertThrows(IllegalStateException::class.java) { BackupCodec.encode(extended, null) }
         reject(extended.copy(marks = listOf(mark.copy(paragraphIndex = 2))))
         reject(extended.copy(activities = listOf(activity.copy(chapterId = "other"))))
         reject(extended.copy(presets = listOf(preset, preset)))

@@ -1,0 +1,76 @@
+{
+  "package": "只看书 · 方案 B 开发源码包",
+  "packageVersion": "1.4.0",
+  "packagedOn": "2026-12-12",
+  "timezone": "Asia/Shanghai",
+  "sourceSiteUrl": "https://zhikanshu-suya-b-1211.linjayce2099.chatgpt.site",
+  "sourceSiteVersion": 3,
+  "sourceCommit": "f5ce2a5c36fe92814a5db926d470855bde415755",
+  "publishedHtmlSha256": "e47c3a4d50d3b5d7fce4a918e3c654e8c907eeb8ef3d96494a42142fa7fabd7b",
+  "format": "HTML + CSS + JavaScript",
+  "packageAdditions": [
+    "Node/Python portable build tools",
+    "local preview server",
+    "54 SVG icons, theme tokens and archived JSON data export",
+    "developer documentation and visual update specification",
+    "App Logo PNG assets, preview and usage documentation"
+  ],
+  "brandAssets": {
+    "name": "翻页如飞",
+    "directory": "assets/brand/",
+    "createdOn": "2026-12-12",
+    "source": "image_gen built-in",
+    "description": "不对称白色翻页向右上舒展成纸翼，内侧冰蓝折面，满幅亮蓝至蓝紫渐变背景",
+    "format": "PNG bitmap",
+    "primary": "assets/brand/app-icon-1024.png",
+    "transparentMarkIncluded": false,
+    "appIconSizes": [
+      1024,
+      512,
+      256,
+      192,
+      180,
+      128,
+      96,
+      72,
+      64,
+      48,
+      32
+    ],
+    "originalsDirectory": "assets/brand/originals/",
+    "documentation": [
+      "assets/brand/README.md",
+      "assets/brand/brand-manifest.json",
+      "assets/brand/preview.html",
+      "assets/brand/PROMPTS.txt"
+    ],
+    "vectorLogoIncluded": false,
+    "integratedIntoApp": true,
+    "overwrittenByExportAssets": false,
+    "integrationSource": "src/brand.js",
+    "artworkVersion": "1.4.0"
+  },
+  "releaseScope": {
+    "description": "1.4.0 unifies reader toolbar colors, defaults application appearance to the system preference, removes redundant page-header theme controls, and replaces the brand with the dynamic turning-paper icon.",
+    "publishedSiteUpdated": true,
+    "appearanceDefault": "system",
+    "appearanceSettingsLocation": "我的 → 设置",
+    "appearanceMigrationMarker": "zhikanshu-b-appearance-system-v1",
+    "readerThemeIndependent": true,
+    "warmPaper": "#F6EED9",
+    "readerToolColorLight": "#30312D",
+    "readerToolColorNight": "#D5D6CD",
+    "brandArtworkVersion": "1.4.0",
+    "functionalSvgIconCount": 54,
+    "preservedBehaviorModules": [
+      "src/data.js",
+      "src/sources.js",
+      "src/reader.js"
+    ],
+    "liveSourceEngineIncluded": false,
+    "browserChecks": "docs/DESIGN.md section 12",
+    "packageChecks": "docs/VALIDATION.md"
+  },
+  "sourceSiteTitle": "只看书 · 方案 B 清爽蓝",
+  "siteDeploymentStatus": "succeeded"
+}

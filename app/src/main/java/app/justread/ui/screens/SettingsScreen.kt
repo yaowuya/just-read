@@ -27,14 +27,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.justread.R
 import app.justread.domain.ReaderSettings
 import app.justread.domain.paletteOf
+import app.justread.ui.GroupRow
 import app.justread.ui.LibraryViewModel
+import app.justread.ui.SegmentedChoice
 import java.util.Locale
 
 private val readerThemes = listOf("paper", "white", "light", "sage", "mist", "dark").filter { it in ReaderSettings.THEMES }
 private val marginChoices = listOf(18f to "窄", 26f to "标准", 34f to "宽")
 private val flowChoices = listOf("paged" to "左右翻页", "scrolling" to "上下滚动")
 private val fontChoices = listOf(true to "宋体 · 书页感", false to "黑体 · 清晰")
-private val appearanceChoices = listOf("light" to "暖白", "white" to "纯白")
+private val appearanceChoices = listOf("system" to "跟随系统", "light" to "白天", "dark" to "夜晚")
 
 /**
  * Reading typography and habits. Shared by the settings page and the reader's full settings sheet,
@@ -210,7 +212,7 @@ private fun SwitchRow(
     }
 }
 
-/** 日间外观、排版、书架分组和替换规则设置。系统切换明暗不改变用户选择。 */
+/** 外观、排版、书架分组和替换规则设置。外观与阅读纸色分开保存。 */
 @Composable
 internal fun SettingsPage(
     model: LibraryViewModel,
@@ -229,28 +231,33 @@ internal fun SettingsPage(
     TaskPage(title = "设置", onBack = onBack) {
         PageColumn {
             BusyBar(model.busy)
-            SectionLabel("日间外观")
-            ChipRow(
+            SectionLabel("外观")
+            SegmentedChoice(
                 options = appearanceChoices,
-                selected = appearanceChoices.first { it.first == file.dayAppearance },
+                // white/未知的旧值没有对应选项，回退到跟随系统；light/dark 是新外观的明确选项。
+                selected = appearanceChoices.firstOrNull { it.first == file.appearance } ?: appearanceChoices.first(),
                 label = { it.second },
                 onSelect = { model.setAppearance(it.first) },
+                modifier = Modifier.fillMaxWidth(),
             )
             Text(
-                "深色模式跟随系统。切回日间时，恢复这里选择的底色和阅读纸色。",
+                "此处只改变应用外观。阅读纸色在「阅读排版」中单独选择，不随应用或系统明暗切换。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (onSources != null || onBackup != null) {
                 GroupCard {
                     if (onSources != null) {
-                        TaskRow(R.drawable.ic_design_source, "书源管理", "导入、启用和批量整理", onClick = onSources)
-                    }
-                    if (onSources != null && onBackup != null) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        GroupRow(
+                            R.drawable.ic_design_source,
+                            "书源管理",
+                            "导入、启用和批量整理",
+                            showDivider = onBackup != null,
+                            onClick = onSources,
+                        )
                     }
                     if (onBackup != null) {
-                        TaskRow(R.drawable.ic_design_archive, "备份与同步", "阅读位置、笔记与配置", onClick = onBackup)
+                        GroupRow(R.drawable.ic_design_archive, "备份与同步", "阅读位置、笔记与配置", onClick = onBackup)
                     }
                 }
             }

@@ -22,6 +22,12 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
+/**
+ * 备份内容。[appearance] 与 [appearanceVersion] 一起说明外观：
+ * - 版本号缺失：0.2.2 及更早版本导出的备份，light / white / dark 都是旧固定偏好，恢复时一律归一为跟随系统。
+ * - 版本号为 [BackupCodec.APPEARANCE_VERSION]：外观是用户的明确选择，只接受跟随系统、白天、夜晚。
+ * 已知边界：0.2.2 及更早版本的客户端按严格 JSON 解析，遇到版本号字段会解析失败，旧版本读不了新版导出的备份；新版读旧版备份不受影响。
+ */
 @Serializable
 data class BackupPayload(
     @EncodeDefault val format: String = BackupCodec.FORMAT,
@@ -36,6 +42,7 @@ data class BackupPayload(
     val activities: List<ActivityEntry> = emptyList(),
     val noteDrafts: Map<String, String> = emptyMap(),
     val appearance: String? = null,
+    val appearanceVersion: Int? = null,
 )
 
 @Serializable
@@ -57,6 +64,8 @@ data class BackupPreview(
 
 object BackupCodec {
     const val FORMAT = "justread-backup-v1"
+    /** 备份里外观语义版本号的当前值；字段含义见 [BackupPayload]。 */
+    const val APPEARANCE_VERSION = 1
     const val ITERATIONS = 210_000
     internal const val MAX_FILE_BYTES = 32 * 1024 * 1024
     private const val KDF = "PBKDF2-HMAC-SHA256"
@@ -69,14 +78,24 @@ object BackupCodec {
     }
     private val random = SecureRandom()
 
+    /**
+     * 把备份内容写成文件：[password] 为空时明文，否则加密，用完即清空。
+     * 先校验内容（[BackupPayload.validate]）。带外观的载荷没有外观语义版本号时补当前版本号，
+     * 保证新版写出的每个备份都能与旧备份区分（见 [BackupPayload]）；调用方写出的其他版本号仍由校验拒绝。
+     */
     fun encode(payload: BackupPayload, password: CharArray?): ByteArray = try {
-        payload.validate()
+        val versioned = if (payload.appearance != null && payload.appearanceVersion == null) {
+            payload.copy(appearanceVersion = APPEARANCE_VERSION)
+        } else {
+            payload
+        }
+        versioned.validate()
         val envelope = if (password == null || password.isEmpty()) {
-            BackupEnvelope(payload = payload)
+            BackupEnvelope(payload = versioned)
         } else {
             val salt = ByteArray(SALT_BYTES).also(random::nextBytes)
             val iv = ByteArray(IV_BYTES).also(random::nextBytes)
-            val plain = json.encodeToString(BackupPayload.serializer(), payload).encodeToByteArray()
+            val plain = json.encodeToString(BackupPayload.serializer(), versioned).encodeToByteArray()
             val encrypted = try {
                 check(plain.size + TAG_BYTES <= MAX_FILE_BYTES / 4 * 3) { "加密备份文件过大。" }
                 cipher(Cipher.ENCRYPT_MODE, password, salt, iv).doFinal(plain)

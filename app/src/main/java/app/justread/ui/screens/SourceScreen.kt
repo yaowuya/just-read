@@ -10,21 +10,24 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.NetworkCheck
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -39,6 +42,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
@@ -57,7 +61,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -71,7 +81,12 @@ import app.justread.source.RuleEngine
 import app.justread.ui.DesignIcon
 import app.justread.ui.IconAction
 import app.justread.ui.LibraryViewModel
-import app.justread.ui.theme.PageGutter
+import app.justread.ui.theme.ButtonRadius
+import app.justread.ui.theme.LocalNarrowLayout
+import app.justread.ui.theme.MinTouchTarget
+import app.justread.ui.theme.SearchFieldRadius
+import app.justread.ui.theme.SourceCardRadius
+import app.justread.ui.theme.bodyGutter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -123,7 +138,7 @@ private fun SourceSortMenu(sort: SourceListSort, grouped: Boolean, model: Librar
     }
 }
 
-/** Source management: search, sort, groups, bulk actions, import, export, edit and diagnostics. */
+/** 展示并筛选已保存书源。批量管理作用于当前结果中的选中项，配置变更交给 ViewModel 持久化。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SourcePage(model: LibraryViewModel, onBack: () -> Unit, initialImport: Boolean = false) {
@@ -331,10 +346,16 @@ internal fun SourcePage(model: LibraryViewModel, onBack: () -> Unit, initialImpo
             ) {
                 Text(if (selecting) "完成" else "批量")
             }
-            TextButton(onClick = { importOpen = true }, enabled = progress == null) {
+            Button(
+                onClick = { importOpen = true },
+                enabled = progress == null,
+                modifier = Modifier.heightIn(min = MinTouchTarget),
+                shape = RoundedCornerShape(ButtonRadius),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            ) {
                 Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("导入")
+                Text("导入", maxLines = 1)
             }
         },
         bottomBar = {
@@ -349,8 +370,9 @@ internal fun SourcePage(model: LibraryViewModel, onBack: () -> Unit, initialImpo
                     onAll = {
                         selected = if (allSelected) emptySet() else visible.map { it.url }.toSet()
                     },
-                ) {
+                ) { compact ->
                     SourceBatchMenu(
+                        compact = compact,
                         enabled = progress == null && chosen.isNotEmpty() && ordered != null && !model.busy,
                         canExport = canExport,
                         checkCount = checkTargets.size,
@@ -374,17 +396,24 @@ internal fun SourcePage(model: LibraryViewModel, onBack: () -> Unit, initialImpo
     ) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = PageGutter, vertical = 12.dp),
+            contentPadding = PaddingValues(horizontal = bodyGutter, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             item { BusyBar(model.busy || ordered == null || pendingExport != null) }
             item {
+                val colors = MaterialTheme.colorScheme
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
                     placeholder = { Text("搜索名称、地址或分组") },
-                    leadingIcon = { DesignIcon(R.drawable.ic_design_search) },
+                    leadingIcon = { DesignIcon(R.drawable.ic_design_search, tint = colors.primary) },
                     singleLine = true,
+                    shape = RoundedCornerShape(SearchFieldRadius),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = colors.surfaceVariant,
+                        unfocusedContainerColor = colors.surfaceVariant,
+                        unfocusedBorderColor = colors.outlineVariant,
+                    ),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -401,10 +430,12 @@ internal fun SourcePage(model: LibraryViewModel, onBack: () -> Unit, initialImpo
                     Box(Modifier.weight(1f)) {
                         TextButton(onClick = { groupPickerOpen = true }) {
                             Text(
-                                "分组：${if (activeGroup == "all") "全部" else activeGroup}",
+                                if (activeGroup == "all") "全部分组" else "分组：$activeGroup",
+                                modifier = Modifier.weight(1f, fill = false),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = null, modifier = Modifier.size(16.dp))
                         }
                     }
                     Text(
@@ -662,46 +693,58 @@ private fun SourceItem(
     onOpen: () -> Unit,
     onToggle: (Boolean) -> Unit,
 ) {
-    val ink = if (source.enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+    val colors = MaterialTheme.colorScheme
+    val narrow = LocalNarrowLayout.current
+    val ink = if (source.enabled) colors.onSurface else colors.onSurfaceVariant
+    val selection = if (selecting) {
+        Modifier.toggleable(checked, role = Role.Checkbox, onValueChange = onChecked)
+    } else {
+        Modifier.clickable(onClick = onOpen)
+    }
+    val border = if (checked) colors.primary.copy(alpha = 0.22f).compositeOver(colors.outlineVariant) else colors.outlineVariant
     Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { if (selecting) onChecked(!checked) else onOpen() },
-        shape = RoundedCornerShape(14.dp),
-        color = if (checked) {
-            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
-        } else {
-            MaterialTheme.colorScheme.surface
-        },
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth().then(selection),
+        shape = RoundedCornerShape(SourceCardRadius),
+        color = if (checked) colors.secondaryContainer else colors.surface,
+        border = BorderStroke(1.dp, border),
     ) {
         Row(
-            Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            Modifier
+                .drawBehind {
+                    if (checked) drawRect(colors.primary, size = Size(3.dp.toPx(), size.height))
+                }
+                .padding(horizontal = if (narrow) 8.dp else 12.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (narrow) 8.dp else 10.dp),
         ) {
-            if (selecting) Checkbox(checked = checked, onCheckedChange = onChecked)
+            if (selecting) {
+                Box(Modifier.size(MinTouchTarget), contentAlignment = Alignment.Center) {
+                    Checkbox(checked = checked, onCheckedChange = null)
+                }
+            }
             Box(
                 Modifier
-                    .size(width = 36.dp, height = 40.dp)
+                    .size(width = if (narrow) 34.dp else 40.dp, height = if (narrow) 40.dp else 44.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                    .background(if (source.enabled) colors.secondaryContainer else colors.surfaceVariant),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(sourceInitial(source.name), style = MaterialTheme.typography.titleMedium, color = ink)
+                Text(sourceInitial(source.name), style = MaterialTheme.typography.titleMedium,
+                    color = if (source.enabled) colors.primary else colors.onSurfaceVariant)
             }
+            // 名称和分组只占剩余宽度，给复选框和开关留足空间。
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(
                     source.name,
                     style = MaterialTheme.typography.titleMedium,
                     color = ink,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     source.url.substringAfter("://").substringBefore('/').substringBefore('#').substringBefore('?'),
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = colors.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -712,8 +755,9 @@ private fun SourceItem(
                     StatusPill(status.label, status.tone)
                     Text(
                         sourceGroupLabel(source),
+                        modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = colors.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -731,20 +775,48 @@ private fun SourceBatchBar(
     allSelected: Boolean,
     progress: Pair<Int, Int>?,
     onAll: () -> Unit,
-    actions: @Composable () -> Unit,
+    actions: @Composable (compact: Boolean) -> Unit,
 ) {
-    Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 3.dp) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = PageGutter), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onAll, enabled = progress == null && visibleCount > 0) {
-                Text(if (allSelected) "取消全选" else "全选")
+    val colors = MaterialTheme.colorScheme
+    val canSelectAll = progress == null && visibleCount > 0
+    val compact = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    Surface(color = colors.surface) {
+        Column(Modifier.fillMaxWidth()) {
+            HorizontalDivider(color = colors.outlineVariant)
+            Column(Modifier.padding(start = bodyGutter, end = bodyGutter, bottom = 8.dp)) {
+                // 把选择摘要放在独立一行，窄屏下操作按钮仍可占满底栏宽度。
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        Modifier
+                            .weight(1f)
+                            .heightIn(min = MinTouchTarget)
+                            .toggleable(allSelected, enabled = canSelectAll, role = Role.Checkbox) { onAll() },
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(checked = allSelected, onCheckedChange = null, enabled = canSelectAll)
+                        Text(
+                            if (allSelected) "取消全选" else if (compact) "全选" else "全选当前结果",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (canSelectAll) colors.primary else colors.onSurfaceVariant,
+                        )
+                    }
+                    Text(
+                        if (progress != null) "正在处理 ${progress.second} 个" else "已选 $chosenCount / $visibleCount",
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                        textAlign = TextAlign.End,
+                    )
+                    // 输入法打开时把批量操作收进菜单，为搜索和可选择的来源留足空间。
+                    if (compact) actions(true)
+                }
+                if (!compact) actions(false)
             }
-            Text(
-                if (progress != null) "正在处理 ${progress.second} 个" else "已选 $chosenCount / $visibleCount",
-                modifier = Modifier.weight(1f),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            actions()
         }
     }
 }

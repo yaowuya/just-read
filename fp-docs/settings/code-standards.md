@@ -11,12 +11,12 @@
 - Rule: 通过 `LibraryViewModel` 获取书库状态，在页面中用 `collectAsStateWithLifecycle()` 订阅。将持久化修改交给已有仓库入口，不在组件中直接写书库文件。
 - Evidence: `app/src/main/java/app/justread/ui/LibraryViewModel.kt:44-45` 暴露仓库状态。`app/src/main/java/app/justread/ui/JustReadRoot.kt:53` 和 `app/src/main/java/app/justread/ui/screens/ShellScreen.kt:102` 按生命周期订阅。
 
-### P002 — 系统决定明暗，保留日间偏好
+### P002 — 默认跟随系统，外观与纸色分开保存
 
 - Rule ID: P002
 - Applies to: appRoot `app/`，应用主题、阅读器和偏好恢复
-- Rule: 系统进入深色模式时切换应用和阅读器，不把系统当下的明暗写成用户偏好。恢复日间时沿用用户选择的暖白或纯白底色和独立纸色。
-- Evidence: `app/src/main/java/app/justread/ui/theme/Theme.kt:100-109` 读取系统模式。`app/src/main/java/app/justread/domain/Models.kt:201-220` 保留日间选择。`app/src/main/java/app/justread/ui/reader/ReaderTones.kt:32` 在夜间覆盖显示颜色。
+- Rule: 外观默认跟随系统；用户在设置中明确选择白天或夜晚时固定该模式。阅读纸色单独保存，不随应用或系统明暗切换。升级时旧版固定外观一次性改为跟随系统，不把系统当下的明暗写成用户偏好。
+- Evidence: `app/src/main/java/app/justread/ui/theme/Theme.kt:402-408` 按保存的外观决定应用明暗。`app/src/main/java/app/justread/domain/Models.kt:213-216` 一次性迁移旧外观。`app/src/main/java/app/justread/ui/reader/ReaderTones.kt:30-45` 只按纸色设置取色。`app/src/main/java/app/justread/ui/screens/SettingsScreen.kt:237-244` 分开提供外观与纸色选项。
 
 ### P003 — 首次安装不注入样书
 

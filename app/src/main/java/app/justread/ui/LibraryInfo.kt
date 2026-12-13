@@ -18,7 +18,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.justread.R
 import app.justread.domain.ActivityEntry
-import app.justread.ui.theme.PageGutter
+import app.justread.ui.theme.bodyGutter
 
 internal fun estimatedReadingMinutes(entries: List<ActivityEntry>): Long = entries.map { it.at }.sorted()
     .zipWithNext().sumOf { (start, end) -> (end - start).takeIf { it in 1..1_800_000L } ?: 0L } / 60_000L
@@ -34,7 +34,7 @@ internal fun OfflineLibrary(model: LibraryViewModel, onBack: () -> Unit, onBook:
     }
     Column(Modifier.fillMaxSize().safeDrawingPadding()) {
         TaskHeading("离线内容", onBack)
-        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(horizontal = PageGutter, vertical = 12.dp)) {
+        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(horizontal = bodyGutter, vertical = 12.dp)) {
             if (cached.isEmpty()) item { Text("暂无可离线阅读的正文。", color = MaterialTheme.colorScheme.onSurfaceVariant) }
             items(cached, key = { it.first.id }) { (book, count) ->
                 DesignRow(R.drawable.ic_design_download, book.title, "$count 章已保存在本机") { onBook(book.id) }
@@ -47,7 +47,7 @@ internal fun OfflineLibrary(model: LibraryViewModel, onBack: () -> Unit, onBook:
 internal fun AboutReading(onBack: () -> Unit) {
     Column(Modifier.fillMaxSize().safeDrawingPadding()) {
         TaskHeading("帮助与关于", onBack)
-        LazyColumn(contentPadding = PaddingValues(horizontal = PageGutter, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        LazyColumn(contentPadding = PaddingValues(horizontal = bodyGutter, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             item {
                 SectionTitle("阅读手势")
                 Text("点正文左右两侧翻页，点中间打开工具。目录、换源、笔记和排版都在底部。", Modifier.padding(top = 6.dp))
@@ -62,7 +62,7 @@ internal fun AboutReading(onBack: () -> Unit) {
             }
             item {
                 SectionTitle("只看书")
-                Text("方案 B · Android ${app.justread.BuildConfig.VERSION_NAME}\nNoto Serif SC 与 Noto Sans SC 采用 SIL Open Font License 1.1。", Modifier.padding(top = 6.dp),
+                Text("方案 B · Android ${app.justread.BuildConfig.VERSION_NAME}\nNoto Serif SC 采用 SIL Open Font License 1.1；黑体使用系统自带 sans-serif。", Modifier.padding(top = 6.dp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }

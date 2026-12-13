@@ -51,7 +51,7 @@ import app.justread.rss.SubscriptionDefinitions
 import app.justread.rss.SubscriptionPreview
 import app.justread.ui.DesignIcon
 import app.justread.ui.LibraryViewModel
-import app.justread.ui.theme.PageGutter
+import app.justread.ui.theme.bodyGutter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -119,13 +119,13 @@ internal fun SubscriptionsPage(model: LibraryViewModel, onBack: () -> Unit) {
                 options = listOf(false, true), selected = showDefinitions,
                 label = { if (it) "订阅定义 ${file.subscriptions.size}" else "订阅源 ${file.rssSources.size}" },
                 onSelect = { if (it != showDefinitions) { request?.cancel(); endSelection(); showDefinitions = it; query = "" } },
-                modifier = Modifier.padding(horizontal = PageGutter),
+                modifier = Modifier.padding(start = bodyGutter, top = 12.dp, end = bodyGutter),
             )
             BusyBar(model.busy)
             key(showDefinitions) {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = PageGutter, vertical = 12.dp),
+                    contentPadding = PaddingValues(horizontal = bodyGutter, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     if (showDefinitions) {

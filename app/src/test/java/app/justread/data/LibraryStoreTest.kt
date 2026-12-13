@@ -56,19 +56,7 @@ class LibraryStoreTest {
         val restored = LibraryStore(directory.root).open()
         assertEquals(old, restored)
         assertEquals("小茶", restored.profileName)
-        assertEquals("white", restored.dayAppearance)
-    }
-
-    @Test fun changesToDayColorPreserveCustomPaperAndLegacyWhitePreference() {
-        val night = legacy.copy(appearance = "dark", lastDayAppearance = "white")
-        assertEquals("white", night.dayAppearance)
-        assertEquals("white", night.localBackup { _, _ -> emptyList() }.appearance)
-        val sage = legacy.copy(settings = legacy.settings.copy(theme = "sage"))
-        assertEquals("sage", sage.withDayAppearance("white").settings.theme)
-        val white = legacy.withDayAppearance("white")
-        assertEquals("white", white.settings.theme)
-        assertEquals("paper", white.withDayAppearance("light").settings.theme)
-        assertSame(white, white.withDayAppearance("dark"))
+        assertEquals("white", restored.appearance)
     }
 
     @Test fun nicknameLimitsCountSupplementaryCharactersAndRejectBlanks() {

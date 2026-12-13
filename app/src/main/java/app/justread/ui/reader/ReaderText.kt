@@ -30,17 +30,21 @@ import app.justread.reader.PageSelection
 import app.justread.reader.PageSlice
 import app.justread.reader.paragraphGap
 
-/** Native font assets shipped in `assets/fonts`. Loaded once per process. */
+/** Native font assets shipped in `assets/fonts`; 黑体 uses the system face. Loaded once per process. */
 object ReaderFonts {
     private val cache = mutableMapOf<String, Typeface>()
 
     const val SERIF = "fonts/NotoSerifSC-Regular.otf"
-    const val SANS = "fonts/NotoSansSC.ttf"
 
-    /** Blocking asset read; call it off the main thread. */
-    fun load(context: Context, serif: Boolean): Typeface = synchronized(cache) {
-        val path = if (serif) SERIF else SANS
-        cache.getOrPut(path) { Typeface.createFromAsset(context.applicationContext.assets, path) }
+    /**
+     * 黑体用系统字体，与本机其它应用一致；宋体仍用随包的 Noto Serif SC。
+     * 资产读取是阻塞的，调用方应放到主线程之外。
+     */
+    fun load(context: Context, serif: Boolean): Typeface {
+        if (!serif) return Typeface.SANS_SERIF
+        return synchronized(cache) {
+            cache.getOrPut(SERIF) { Typeface.createFromAsset(context.applicationContext.assets, SERIF) }
+        }
     }
 }
 

@@ -1,0 +1,93 @@
+{
+  "note": "Generated reference snapshot. Runtime sources of truth: src/base.css, src/reader.css and App.defaultState().",
+  "app": {
+    "light": {
+      "bg": "#ffffff",
+      "panel": "#ffffff",
+      "panel-soft": "#f1f5fa",
+      "text": "#19243a",
+      "secondary": "#606e84",
+      "border": "#e5ebf3",
+      "action": "#1769db",
+      "action-text": "#ffffff",
+      "selected": "#eaf3ff",
+      "danger": "#c44654",
+      "brand": "#279df4",
+      "tint": "#edf5ff",
+      "success": "#208260",
+      "paper": "#f6eed9",
+      "ink": "#25291f",
+      "muted": "var(--secondary)",
+      "white": "var(--text)",
+      "black": "var(--bg)",
+      "accent": "var(--action)"
+    },
+    "darkOverrides": {
+      "bg": "#131b28",
+      "panel": "#1c2738",
+      "panel-soft": "#253247",
+      "text": "#edf3fc",
+      "secondary": "#adbbd0",
+      "border": "#344258",
+      "action": "#79b8ff",
+      "action-text": "#102340",
+      "selected": "#263f60",
+      "brand": "#67b9ff",
+      "tint": "#1b304a",
+      "success": "#76d8b2",
+      "danger": "#ff9ca9"
+    }
+  },
+  "reader": {
+    "paper": {
+      "read-bg": "#F6EED9",
+      "read-text": "#30312d",
+      "read-muted": "#68695f",
+      "read-panel": "#F8F0DB",
+      "read-line": "#ded8c7",
+      "read-accent": "#155FC8",
+      "read-accent-soft": "#EAF3FF"
+    },
+    "white": {
+      "read-bg": "#fdfcf8",
+      "read-text": "#30312d",
+      "read-muted": "#72736b",
+      "read-panel": "#f7f6f2",
+      "read-line": "#e2e0d8"
+    },
+    "mint": {
+      "read-bg": "#e7ece3",
+      "read-text": "#343b32",
+      "read-muted": "#65705f",
+      "read-panel": "#edf1e9",
+      "read-line": "#d0d8cb"
+    },
+    "night": {
+      "read-bg": "#20211f",
+      "read-text": "#d5d6cd",
+      "read-muted": "#a8aaa0",
+      "read-panel": "#282a26",
+      "read-line": "#41433b",
+      "read-accent": "#79B8FF",
+      "read-accent-soft": "#263F60"
+    }
+  },
+  "initialAppearance": "system",
+  "initialReadingSettings": {
+    "fontSize": 22,
+    "lineHeight": 1.95,
+    "font": "serif",
+    "readerTheme": "paper",
+    "readingMode": "page",
+    "margin": 26,
+    "paragraphGap": 22,
+    "autoHide": true
+  },
+  "layout": {
+    "shelfColumns": 3,
+    "desktopPhoneWidth": 390,
+    "desktopPhoneHeight": 804,
+    "iconViewBox": "0 0 24 24",
+    "iconStrokeWidth": 1.7
+  }
+}

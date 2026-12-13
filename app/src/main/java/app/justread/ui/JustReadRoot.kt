@@ -2,7 +2,9 @@ package app.justread.ui
 
 import androidx.activity.compose.LocalActivity
 import android.net.Uri
+import android.os.Build
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -13,14 +15,16 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -32,37 +36,49 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import app.justread.domain.Book
-import app.justread.source.SearchHit
+import app.justread.domain.paletteOf
 import app.justread.ui.reader.ReaderScreen
 import app.justread.ui.screens.BackupScreen
 import app.justread.ui.screens.BookDetails
 import app.justread.ui.screens.HistoryScreen
 import app.justread.ui.screens.ImportScreen
 import app.justread.ui.screens.NotesScreen
-import app.justread.ui.screens.RemoteBookDialog
+import app.justread.ui.screens.RemoteBook
+import app.justread.ui.screens.RemoteBookPage
 import app.justread.ui.screens.RssScreen
 import app.justread.ui.screens.SearchScreen
 import app.justread.ui.screens.SettingsPage
 import app.justread.ui.screens.ShellScreen
 import app.justread.ui.screens.SourcePage
 import app.justread.ui.theme.JustReadTheme
+import app.justread.ui.theme.LocalNarrowLayout
+import app.justread.ui.theme.NarrowBreakpoint
 
-/** 书架与发现共用搜索页；启动只读取当前用户的书库。 */
+/** 书架与发现共用搜索页，启动只读取当前用户的书库。阅读页的系统栏图标与保存的纸色配对。 */
 @Composable
 fun JustReadRoot(model: LibraryViewModel) {
     val snapshot by model.library.collectAsStateWithLifecycle()
-    JustReadTheme(snapshot.file.dayAppearance) {
+    JustReadTheme(snapshot.file.appearance) { NarrowLayoutProvider {
         val nav = rememberNavController()
         val route by nav.currentBackStackEntryAsState()
         val snackbar = remember { SnackbarHostState() }
         val message = model.message
         val reader = route?.destination?.route?.startsWith("reader/") == true
-        val darkBars = isNight() || (reader && snapshot.file.settings.theme == "dark")
+        val readerPalette = if (reader) paletteOf(snapshot.file.settings.theme) else null
+        val darkBars = readerPalette?.dark ?: isNight()
+        val barBackground = readerPalette?.background?.toInt() ?: MaterialTheme.colorScheme.background.toArgb()
         val window = LocalActivity.current?.window
-        SideEffect {
-            if (window != null) WindowCompat.getInsetsController(window, window.decorView).apply {
-                isAppearanceLightStatusBars = !darkBars
-                isAppearanceLightNavigationBars = !darkBars
+        // Activity 会在系统明暗变化时重设系统栏，即使当前外观固定，也要恢复这里的图标对比度。
+        val uiMode = LocalConfiguration.current.uiMode
+        LaunchedEffect(window, darkBars, barBackground, uiMode) {
+            if (window != null) {
+                // Android 8–9 的三键导航有不透明底，不能保留由系统明暗决定的遮罩。
+                @Suppress("DEPRECATION")
+                if (Build.VERSION.SDK_INT < 29) window.navigationBarColor = barBackground
+                WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !darkBars
+                    isAppearanceLightNavigationBars = !darkBars
+                }
             }
         }
         LaunchedEffect(message) {
@@ -75,7 +91,19 @@ fun JustReadRoot(model: LibraryViewModel) {
             containerColor = MaterialTheme.colorScheme.background,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             snackbarHost = {
-                SnackbarHost(snackbar, Modifier.navigationBarsPadding().padding(bottom = if (route?.destination?.route == "shell") 74.dp else 0.dp))
+                SnackbarHost(
+                    hostState = snackbar,
+                    modifier = Modifier.navigationBarsPadding()
+                        .padding(bottom = if (route?.destination?.route == "shell") 74.dp else 0.dp)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                ) { data ->
+                    DesignToast(
+                        message = data.visuals.message,
+                        actionLabel = data.visuals.actionLabel,
+                        onAction = data::performAction,
+                        onDismiss = if (data.visuals.withDismissAction) data::dismiss else null,
+                    )
+                }
             },
         ) { padding ->
             Box(Modifier.fillMaxSize().padding(padding)) {
@@ -85,7 +113,7 @@ fun JustReadRoot(model: LibraryViewModel) {
                         if (snapshot.failure != null) androidx.compose.material3.Button(onClick = model::retryLibrary) { Text("重试") }
                     }
                 } else {
-                    var remote by remember { mutableStateOf<SearchHit?>(null) }
+                    var remote by remember { mutableStateOf<RemoteBook?>(null) }
                     NavHost(navController = nav, startDestination = "shell") {
                         composable("shell") {
                             ShellScreen(model,
@@ -101,7 +129,7 @@ fun JustReadRoot(model: LibraryViewModel) {
                                 onSettings = { nav.navigate("settings") },
                                 onSearch = { nav.navigate("search") },
                                 onDetails = nav::details,
-                                onRemote = { remote = it },
+                                onRemote = { remote = RemoteBook(it) },
                                 onOpenBook = { nav.read(it, it.chapterIndex, it.paragraphIndex, it.characterOffset) },
                             )
                         }
@@ -142,17 +170,29 @@ fun JustReadRoot(model: LibraryViewModel) {
                                 onBackup = { nav.navigate("backup") })
                         }
                     }
-                    remote?.let { hit ->
-                        RemoteBookDialog(hit, model, onDismiss = { remote = null }) { book, chapter ->
-                            if (remote == hit) {
+                    remote?.let { target ->
+                        RemoteBookPage(target, model, onBack = { remote = null }) { book, chapter, paragraph, offset ->
+                            if (remote == target) {
                                 remote = null
-                                if (chapter == null) nav.details(book.id) else nav.read(book, chapter, 0, 0)
+                                if (chapter == null) nav.details(book.id) else nav.read(book, chapter, paragraph, offset)
                             }
                         }
                     }
                 }
             }
         }
+    } // Scaffold
+    } // NarrowLayoutProvider
+} // JustReadTheme
+
+/**
+ * 根节点按可用宽度提供窄屏标记（宽度 ≤ 370dp），页面据此取窄屏数值。
+ * 只包住现有内容，不改变导航与页面逻辑。
+ */
+@Composable
+private fun NarrowLayoutProvider(content: @Composable () -> Unit) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        CompositionLocalProvider(LocalNarrowLayout provides (maxWidth <= NarrowBreakpoint), content = content)
     }
 }
 

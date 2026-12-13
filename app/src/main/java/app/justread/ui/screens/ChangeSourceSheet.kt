@@ -1,11 +1,14 @@
 package app.justread.ui.screens
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -20,8 +23,13 @@ import app.justread.domain.BookSource
 import app.justread.domain.ChangeSourceSettings
 import app.justread.ui.ChangeRequest
 import app.justread.ui.LibraryViewModel
+import app.justread.ui.PrimaryButton
 import app.justread.ui.rememberChapterConfirmation
-import kotlinx.coroutines.CancellationException
+import app.justread.ui.theme.BadgeRadius
+import app.justread.ui.theme.SheetRadius
+import app.justread.ui.theme.SourceCardRadius
+import app.justread.ui.theme.bodyGutter
+import app.justread.ui.theme.designColors
 import kotlinx.coroutines.launch
 
 @Composable
@@ -47,17 +55,27 @@ private fun MigrationFields(settings: ChangeSourceSettings, change: (ChangeSourc
     Toggle("换源成功后清除原网络书缓存", deleteCachedChapters) { change(copy(deleteCachedChapters = it)) }
 }
 
+/**
+ * 展示换源选项、查找进度和候选。选定候选后由 ViewModel 校验正文并应用结果。
+ * [autoStart] 为真时打开即按全部可用来源查找（阅读页换源，参考 read-pilot）；
+ * [topContent] 显示在候选之前，用于放本机版本等附加入口。
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ChangeSourceSheet(
     model: LibraryViewModel, ids: List<String>, onClose: () -> Unit,
     singleMode: String? = null, onSwitched: (Book, String) -> Unit = { _, _ -> },
+    autoStart: Boolean = false,
+    topContent: (@Composable () -> Unit)? = null,
 ) {
     val single = singleMode != null
     val snapshot by model.library.collectAsStateWithLifecycle()
     val file = snapshot.file
     val books = remember(ids, file.books) { file.books.filter { it.id in ids && it.inShelf } }
     val current = books.firstOrNull()
+    val currentSource = remember(file.sources, current?.sourceId) {
+        file.sources.firstOrNull { it.url == current?.sourceId }
+    }
     val task = model.sourceChanges
     val input = task.request?.takeIf { it.ids == ids && it.single == single }
     val preview = if (input == null) null else task.preview
@@ -82,6 +100,19 @@ internal fun ChangeSourceSheet(
     val filtered = remember(sources, filter) { filterSources(sources, emptyList(), filter, "all", "all") }
     val targets = selected.intersect(sources.mapTo(hashSetOf()) { it.url })
     val matches = preview.orEmpty().count { it.candidates.isNotEmpty() && it.book.id !in omitted }
+    val clearsNetworkCache = mode == "book" && input?.options?.deleteCachedChapters == true
+    // 阅读页换源打开即搜索：默认全部可用来源，之后可用「重新选择」缩小范围。
+    var autoStarted by remember { mutableStateOf(false) }
+    LaunchedEffect(autoStart, input) {
+        if (!autoStart || autoStarted || input != null) return@LaunchedEffect
+        autoStarted = true
+        val all = sources.mapTo(hashSetOf()) { it.url }
+        if (all.isEmpty()) return@LaunchedEffect
+        selected = all
+        status = ""
+        omitted = emptySet()
+        task.start(ChangeRequest(ids, all, settings, single, keyword.takeIf { single }))
+    }
     fun close() {
         if (applying) return
         if (!background && input != null) task.clear()
@@ -109,11 +140,36 @@ internal fun ChangeSourceSheet(
         }
     }
     val state = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
-    ModalBottomSheet(onDismissRequest = ::close, sheetState = state, sheetGesturesEnabled = false,
-        containerColor = MaterialTheme.colorScheme.surface) {
-        SheetFrame(if (single) "查找同名书" else "批量换源", onClose = ::close, scrollable = false, footer = {
+    ModalBottomSheet(
+        onDismissRequest = ::close,
+        sheetState = state,
+        sheetGesturesEnabled = false,
+        shape = RoundedCornerShape(topStart = SheetRadius, topEnd = SheetRadius),
+        containerColor = MaterialTheme.colorScheme.surface,
+        scrimColor = MaterialTheme.designColors.scrim,
+        dragHandle = null,
+        contentWindowInsets = { WindowInsets.safeDrawing },
+    ) {
+        SheetFrame(if (single) "切换书源" else "批量换源", onClose = ::close, scrollable = false, footer = {
+            // 失败说的是刚操作的候选，留在视口内，不要求用户滚回列表顶部。
+            if (single && !applying && preview != null && status.isNotBlank()) {
+                Text(status, Modifier.padding(horizontal = bodyGutter, vertical = 8.dp),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+            if (!single && !applying && result == null && preview != null && clearsNetworkCache && matches > 0) {
+                Text("成功换源的网络书将清空原缓存。", Modifier.padding(horizontal = bodyGutter, vertical = 8.dp),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             when {
-                applying -> Text(status, Modifier.padding(18.dp))
+                applying -> Column(Modifier.fillMaxWidth()) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Text(
+                        status,
+                        Modifier.padding(horizontal = bodyGutter, vertical = 14.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 result != null -> StickyActions("完成", ::close)
                 pending -> StickyActions("取消查找", { task.clear() }, secondaryLabel = "后台继续", onSecondary = { background = true; close() })
                 preview == null -> StickyActions("查找 · ${targets.size} 个源", {
@@ -126,16 +182,62 @@ internal fun ChangeSourceSheet(
                 }, matches > 0, "重新选择", { task.clear() })
             }
         }) {
+            topContent?.invoke()
             val outcome = result
+            val modeOptions = listOfNotNull("book" to "整本", if (current?.remote == true) "chapter" to "本章" else null, "copy" to "副本")
+            val applyLabel = when (mode) {
+                "chapter" -> "替换本章"
+                "copy" -> "存为副本"
+                else -> "整本换源"
+            }
             when {
                 outcome != null -> {
-                    Text("已换源 ${outcome.changed} 本 · 失败 ${outcome.failed} 本 · 跳过 ${outcome.skipped} 本")
-                    LazyColumn { items(outcome.reasons) { Text(it, Modifier.padding(vertical = 6.dp)) } }
+                    LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        item { Notice("已换源 ${outcome.changed} 本 · 失败 ${outcome.failed} 本 · 跳过 ${outcome.skipped} 本") }
+                        items(outcome.reasons) {
+                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
                 }
-                pending -> { LinearProgressIndicator(Modifier.fillMaxWidth()); Text(task.status) }
+                pending -> {
+                    // 搜索中就把已经找到的候选展示出来，不必等 1000 多个书源全部跑完。
+                    val rows = if (single) {
+                        task.partial.firstOrNull { it.book.id == current?.id }?.candidates.orEmpty()
+                    } else emptyList()
+                    LazyColumn(
+                        Modifier.fillMaxWidth().weight(1f, fill = false),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        item {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                BusyBar(true)
+                                Notice(task.status)
+                            }
+                        }
+                        if (rows.isNotEmpty()) {
+                            item { SectionLabel("候选书源 · ${rows.size}") }
+                            item {
+                                ChipRow(
+                                    modeOptions,
+                                    modeOptions.firstOrNull { it.first == mode } ?: modeOptions.first(),
+                                    { it.second },
+                                    { mode = it.first },
+                                )
+                            }
+                            items(rows, key = { it.source.url }) { row ->
+                                CandidateRow(
+                                    model, row, file.sources.firstOrNull { it.url == row.source.url }?.enabled == true,
+                                    applyLabel, clearsNetworkCache && current?.remote == true,
+                                ) {
+                                    current?.let { book -> apply(listOf(SourceChange(book, listOf(row)))) }
+                                }
+                            }
+                        }
+                    }
+                }
                 preview == null -> {
-                    if (input != null && task.status.isNotBlank()) Notice(task.status)
                     LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (input != null && task.status.isNotBlank()) item { Notice(task.status) }
                         item {
                             if (single) OutlinedTextField(keyword, { keyword = it.take(160) }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("搜索书名") })
                             else Text("已选 ${books.size} 本。跳过本地书与当前来源，先比对目录，确认后再换源。", style = MaterialTheme.typography.bodySmall)
@@ -148,7 +250,7 @@ internal fun ChangeSourceSheet(
                             Row(Modifier.horizontalScroll(rememberScrollState())) {
                                 TextButton(onClick = { selected = selected + filtered.map { it.url } }) { Text("选择筛选结果") }
                                 TextButton(onClick = { selected = emptySet() }) { Text("清空") }
-                                val group = file.sources.firstOrNull { it.url == current?.sourceId }?.sourceTags()?.toSet().orEmpty()
+                                val group = currentSource?.sourceTags()?.toSet().orEmpty()
                                 if (single && group.isNotEmpty()) TextButton(onClick = {
                                     selected = sources.filter { it.sourceTags().any(group::contains) }.mapTo(hashSetOf()) { it.url }
                                 }) { Text("同分组") }
@@ -161,24 +263,57 @@ internal fun ChangeSourceSheet(
                     }
                 }
                 else -> {
-                    if (settings.deleteCachedChapters && mode == "book") Notice("成功换源的网络书将清空原缓存。", tone = StatusTone.Warn)
-                    if (status.isNotBlank()) Text(status, color = MaterialTheme.colorScheme.error)
-                    if (single) {
-                        val options = listOfNotNull("book" to "整本", if (current?.remote == true) "chapter" to "本章" else null, "copy" to "副本")
-                        ChipRow(options, options.firstOrNull { it.first == mode } ?: options.first(), { it.second }, { mode = it.first })
-                        val rows = preview.firstOrNull()?.candidates.orEmpty()
-                        if (rows.isEmpty()) Text("未找到同名书，${preview.sumOf { it.failures }} 个书源请求失败。")
-                        else TextButton(onClick = { byName = !byName }) { Text(if (byName) "恢复默认排序" else "按书源名称排序") }
-                        LazyColumn(Modifier.weight(1f, fill = false)) {
-                            items(if (byName) rows.sortedBy { it.source.name } else rows, key = { it.source.url }) { row ->
-                                CandidateRow(model, row, file.sources.firstOrNull { it.url == row.source.url }?.enabled == true) {
-                                    apply(listOf(preview.first().copy(candidates = listOf(row))))
+                    // 摘要和筛选随候选一起滚动，让窄屏和大字模式仍能访问末尾操作。
+                    LazyColumn(
+                        Modifier.fillMaxWidth().weight(1f, fill = false),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (single && current != null) {
+                            item {
+                                val colors = MaterialTheme.colorScheme
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(SourceCardRadius),
+                                    color = colors.secondaryContainer,
+                                    border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.22f)),
+                                ) {
+                                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text(current.title, style = MaterialTheme.typography.titleLarge, maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis)
+                                        if (current.author.isNotBlank()) {
+                                            Text(current.author, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                                        }
+                                        currentSource?.let {
+                                            Text("当前来源 · ${it.name}", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                                        }
+                                    }
                                 }
                             }
                         }
-                    } else {
-                        Text("可迁移 ${preview.count { it.status == ChangeStatus.Matched }} 本 · 未找到 ${preview.count { it.status == ChangeStatus.Missing }} 本 · 跳过 ${preview.count { it.status == ChangeStatus.Skipped }} 本")
-                        LazyColumn(Modifier.weight(1f, fill = false)) {
+                        if (single) {
+                            item {
+                                ChipRow(modeOptions, modeOptions.firstOrNull { it.first == mode } ?: modeOptions.first(), { it.second }, { mode = it.first })
+                            }
+                            val rows = preview.firstOrNull()?.candidates.orEmpty()
+                            if (rows.isEmpty()) {
+                                item { Notice("未找到同名书，${preview.sumOf { it.failures }} 个书源请求失败。") }
+                            } else {
+                                item {
+                                    TextButton(onClick = { byName = !byName }) { Text(if (byName) "恢复默认排序" else "按书源名称排序") }
+                                }
+                            }
+                            items(if (byName) rows.sortedBy { it.source.name } else rows, key = { it.source.url }) { row ->
+                                CandidateRow(
+                                    model, row, file.sources.firstOrNull { it.url == row.source.url }?.enabled == true,
+                                    applyLabel, clearsNetworkCache && current?.remote == true,
+                                ) {
+                                    apply(listOf(preview.first().copy(candidates = listOf(row))))
+                                }
+                            }
+                        } else {
+                            item {
+                                Notice("可迁移 ${preview.count { it.status == ChangeStatus.Matched }} 本 · 未找到 ${preview.count { it.status == ChangeStatus.Missing }} 本 · 跳过 ${preview.count { it.status == ChangeStatus.Skipped }} 本")
+                            }
                             items(preview, key = { it.book.id }) { item ->
                                 val name = item.book.title
                                 val picked = item.candidates.firstOrNull()
@@ -196,23 +331,56 @@ internal fun ChangeSourceSheet(
 }
 
 @Composable
-private fun CandidateRow(model: LibraryViewModel, row: Candidate, enabled: Boolean, apply: () -> Unit) {
+private fun CandidateRow(
+    model: LibraryViewModel,
+    row: Candidate,
+    enabled: Boolean,
+    applyLabel: String,
+    clearsCache: Boolean,
+    apply: () -> Unit,
+) {
     var menu by remember { mutableStateOf(false) }
     var remove by remember { mutableStateOf(false) }
     val source = row.source
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(source.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("${row.book.author} · ${row.book.chapters.size} 章 · ${if (row.words > 0) "本章 ${row.words} 字" else "字数未知"}", style = MaterialTheme.typography.bodySmall)
-        }
-        TextButton(onClick = apply, enabled = enabled && !model.busy) { Text(if (enabled) "使用" else "不可用") }
-        Box {
-            TextButton(onClick = { menu = true }, enabled = enabled) { Text("更多") }
-            DropdownMenu(menu, { menu = false }) {
-                DropdownMenuItem({ Text("置顶书源") }, { menu = false; model.moveSource(source.url, SourceMove.Top, null) })
-                DropdownMenuItem({ Text("置底书源") }, { menu = false; model.moveSource(source.url, SourceMove.Bottom, null) })
-                DropdownMenuItem({ Text("停用书源") }, { menu = false; model.setSourceEnabled(source.url, false) })
-                DropdownMenuItem({ Text("删除书源") }, { menu = false; remove = true })
+    val colors = MaterialTheme.colorScheme
+    val words = if (row.words > 0) "本章 ${row.words} 字" else "字数未知"
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(SourceCardRadius),
+        color = if (enabled) colors.surface else colors.surfaceVariant,
+        border = BorderStroke(1.dp, colors.outlineVariant),
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(source.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (row.book.author.isNotBlank()) {
+                Text(row.book.author, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+            Text(
+                "${row.book.chapters.size} 章 · $words",
+                modifier = Modifier.background(colors.surfaceVariant, RoundedCornerShape(BadgeRadius))
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+            )
+            HorizontalDivider(color = colors.outlineVariant)
+            if (clearsCache && enabled) {
+                Text("成功后将清空原网络书缓存。", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box {
+                    TextButton(onClick = { menu = true }, enabled = enabled) { Text("更多") }
+                    DropdownMenu(menu, { menu = false }) {
+                        DropdownMenuItem({ Text("置顶书源") }, { menu = false; model.moveSource(source.url, SourceMove.Top, null) })
+                        DropdownMenuItem({ Text("置底书源") }, { menu = false; model.moveSource(source.url, SourceMove.Bottom, null) })
+                        DropdownMenuItem({ Text("停用书源") }, { menu = false; model.setSourceEnabled(source.url, false) })
+                        DropdownMenuItem({ Text("删除书源") }, { menu = false; remove = true })
+                    }
+                }
+                PrimaryButton(if (enabled) applyLabel else "不可用", apply, enabled = enabled && !model.busy)
             }
         }
     }

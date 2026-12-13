@@ -22,6 +22,10 @@ internal class SourceChangeSession(private val repository: LibraryRepository, pr
         private set
     var preview by mutableStateOf<List<SourceChange>?>(null)
         private set
+
+    /** 搜索中逐条到达的候选；查找完成时由 [preview] 取代。 */
+    var partial by mutableStateOf<List<SourceChange>>(emptyList())
+        private set
     var status by mutableStateOf("")
         private set
     var searching by mutableStateOf(false)
@@ -36,9 +40,15 @@ internal class SourceChangeSession(private val repository: LibraryRepository, pr
         job = scope.launch {
             try {
                 repository.setChangeSettings(input.options)
-                val result = repository.previewChanges(input.ids, input.sources, input.options, input.single, input.keyword) {
-                    if (request === input) status = it
-                }
+                val result = repository.previewChanges(
+                    input.ids, input.sources, input.options, input.single, input.keyword,
+                    progress = { if (request === input) status = it },
+                    onPreview = { update ->
+                        if (request === input) {
+                            partial = partial.filterNot { it.book.id == update.book.id } + update
+                        }
+                    },
+                )
                 if (request === input) {
                     preview = result
                     status = "查找完成"
@@ -53,6 +63,7 @@ internal class SourceChangeSession(private val repository: LibraryRepository, pr
         job?.cancel()
         job = null
         preview = null
+        partial = emptyList()
         searching = false
         request = null
         status = ""

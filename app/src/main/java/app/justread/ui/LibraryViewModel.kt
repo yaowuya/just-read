@@ -532,7 +532,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     fun updateSettings(settings: ReaderSettings) = work { repository.updateSettings(settings) }
 
     fun setGrid(grid: Boolean) = work { repository.setShelfGrid(grid) }
-    /** 设置日间配色；深色模式由系统配置直接驱动。 */
+    /** 在跟随系统、白天、夜晚之间切换外观；阅读纸色单独保存，不随外观改变。 */
     fun setAppearance(mode: String) = work { repository.setAppearance(mode) }
     fun setShelfFilter(filter: String) = work { repository.setShelfFilter(filter) }
     fun setShelfSort(sort: String) = work { repository.setShelfSort(sort) }

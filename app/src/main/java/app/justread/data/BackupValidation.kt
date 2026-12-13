@@ -2,6 +2,7 @@ package app.justread.data
 
 import app.justread.domain.Book
 import app.justread.domain.ChapterMeta
+import app.justread.domain.LibraryFile
 import app.justread.domain.ReaderMark
 import app.justread.text.TextRules
 
@@ -39,7 +40,15 @@ internal fun BackupPayload.validate() {
     validateTextRules(byId.keys)
     presets.indexById("阅读预设", 10) { it.id }
     check(presets.all { it.name.isNotBlank() && it.name.length <= 24 }) { "备份阅读预设名称无效。" }
-    check(appearance == null || appearance in setOf("light", "white", "dark", "system")) { "备份外观设置无效。" }
+    // 外观语义版本号缺失表示旧备份：light / white / dark 都是旧固定偏好，放行校验，由恢复归一为跟随系统。
+    // 带当前版本号的备份里外观是用户的明确选择，只接受当前三项；未知版本号无法判断语义，直接拒绝。
+    val version = appearanceVersion
+    check(version == null || version == BackupCodec.APPEARANCE_VERSION) {
+        "备份外观版本 $version 不受支持，请升级应用或重新导出备份。"
+    }
+    check(if (version == null) appearance == null || appearance in LibraryFile.APPEARANCES + "white" else appearance in LibraryFile.APPEARANCES) {
+        "备份外观设置无效，只支持跟随系统、白天或夜晚。"
+    }
 }
 
 private fun BackupPayload.validateBooks(groupIds: Set<String>): Map<String, Map<String, ChapterMeta>> {
