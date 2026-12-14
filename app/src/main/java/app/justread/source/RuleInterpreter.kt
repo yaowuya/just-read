@@ -14,9 +14,10 @@ import org.jsoup.nodes.TextNode
 /**
  * Evaluates the declarative subset of imported source rules.
  *
- * One interpreter owns one [RuleSession], so `@put:` / `@get:` values never leak between
- * books, chapters or pages. Every selector failure is contained: a branch that cannot run
- * contributes nothing, which lets a following `||` branch still supply a value.
+ * One interpreter owns one [RuleSession]. The caller shares that session across the rows and
+ * pages of one read, so `@put:` values can reach a later `@get:`; it is never shared between
+ * books or sources. Every selector failure is contained: a branch that cannot run contributes
+ * nothing, which lets a following `||` branch still supply a value.
  */
 class RuleInterpreter(
     val session: RuleSession = RuleSession(),
@@ -57,8 +58,14 @@ class RuleInterpreter(
     fun extractFirst(input: RuleNode, rule: String?): String = extractInternal(input, rule, firstOnly = true)
 
     /** Extracts a list-item link. JSON rows may fill a fixed template from their own fields. */
-    fun extractBookUrl(input: RuleNode, rule: String?): String {
+    fun extractBookUrl(input: RuleNode, rule: String?, baseUrl: String = ""): String {
         val template = rule?.trim().orEmpty()
+        // Only a whole <js> block or a top-level @js: post-processor is executable. A literal
+        // template containing "<js>" must stay on the normal path, where invalid markup drops it.
+        if (isWholeScriptRule(template) || RuleTokenizer.indexOfTopLevel(template, "@js:", ignoreCase = true) >= 0) {
+            // A book URL script runs on this row; `result` must not be the whole search page.
+            return extractWithScripts(input, template, firstOnly = true, baseUrl = baseUrl)
+        }
         if (input is RuleNode.Html && input.element.normalName() == "a" && template.equals("a@href", ignoreCase = true)) {
             return extractFirst(input, "href")
         }
@@ -90,14 +97,22 @@ class RuleInterpreter(
         rule: String?,
         rawSource: String = "",
         firstOnly: Boolean = false,
+        baseUrl: String = "",
     ): String {
         if (rule.isNullOrEmpty()) return ""
-        val (remaining, simpleKeys) = applyPuts(input, rule)
+        val (remaining, simpleKeys) = applyPuts(input, rule, rawSource, baseUrl)
         readStandaloneGet(remaining)?.let { return it }
         val prepared = interpolateGets(remaining)
+        // A whole <js> block is a field expression; @js: keeps its post-processing path below.
+        jsBlock.matchEntire(prepared.trim())?.let { block ->
+            val value = evaluateScript(block.groupValues[1].trim(), rawSource.ifBlank { sourceText(input) }, baseUrl)
+            if (value.length > maxOutput) throw RuleFormatException("脚本处理结果过大。")
+            simpleKeys.forEach { session.put(it, value) }
+            return value
+        }
         val marker = RuleTokenizer.indexOfTopLevel(prepared, "@js:", ignoreCase = true)
         if (marker < 0) {
-            val value = extractPrepared(input, prepared, firstOnly)
+            val value = extractPrepared(input, prepared, firstOnly, rawSource, baseUrl)
             simpleKeys.forEach { session.put(it, value) }
             return value
         }
@@ -106,11 +121,12 @@ class RuleInterpreter(
         val firstHash = tail.indexOf("##")
         val script = if (firstHash < 0) tail else tail.substring(0, firstHash).trim()
         if (script.isEmpty()) throw RuleFormatException("JavaScript 后处理规则不能为空。")
-        if (!ScriptSandbox.isSandboxed(script)) {
-            throw RuleFormatException("书源规则脚本依赖不支持的宿主接口，或超过沙箱限制。")
+        val extracted = if (baseRule.isBlank()) {
+            rawSource.ifBlank { sourceText(input) }
+        } else {
+            extractPrepared(input, baseRule, firstOnly, rawSource, baseUrl)
         }
-        val extracted = if (baseRule.isBlank()) rawSource else extractPrepared(input, baseRule, firstOnly)
-        var value = ScriptSandbox.evaluate(script, extracted)
+        var value = evaluateScript(script, extracted, baseUrl)
         if (value.length > maxOutput) throw RuleFormatException("脚本处理结果过大。")
         if (firstHash >= 0) {
             val cleanup = ContentReplacement.parseField(tail.substring(firstHash))
@@ -132,6 +148,35 @@ class RuleInterpreter(
         }
         simpleKeys.forEach { session.put(it, value) }
         return value
+    }
+
+    /** True when [rule] is one whole `<js>` / `@js:` block rather than a selector chain. */
+    fun isWholeScriptRule(rule: String?): Boolean {
+        if (rule.isNullOrBlank()) return false
+        // @put may decorate either side of a list script; selectWithScripts removes it before
+        // evaluating, so the root guard must see the same script shape.
+        return wholeScript(putPattern.replace(rule, "").trim()) != null
+    }
+
+    /**
+     * Selects list rows, evaluating a whole `<js>` / `@js:` rule inside the sandbox.
+     *
+     * The script result is decoded by [nodesFromScriptList]: JSON arrays or HTML children become
+     * row nodes, and plain text is split into one row per line. Rules without a script use the
+     * ordinary selector path.
+     */
+    fun selectWithScripts(
+        input: RuleNode,
+        rule: String?,
+        rawSource: String = "",
+        baseUrl: String = "",
+    ): List<RuleNode> {
+        if (rule.isNullOrEmpty()) return emptyList()
+        val (remaining, _) = applyPuts(input, rule, rawSource, baseUrl)
+        val prepared = interpolateGets(remaining).trim()
+        val script = wholeScript(prepared) ?: return selectCombined(input, prepared, allowThrow = true)
+        val result = evaluateScript(script, rawSource.ifBlank { sourceText(input) }, baseUrl)
+        return nodesFromScriptList(result)
     }
 
     /** Turns a sandboxed list-script result into row nodes. */
@@ -157,29 +202,63 @@ class RuleInterpreter(
         return lines.map { RuleNode.Json(JsonPrimitive(it)) }
     }
 
-    private fun extractInternal(input: RuleNode, rule: String?, firstOnly: Boolean): String {
+    private fun extractInternal(
+        input: RuleNode,
+        rule: String?,
+        firstOnly: Boolean,
+        rawSource: String = "",
+        baseUrl: String = "",
+    ): String {
         if (rule.isNullOrEmpty()) return ""
-        val (remaining, simpleKeys) = applyPuts(input, rule)
+        val (remaining, simpleKeys) = applyPuts(input, rule, rawSource, baseUrl)
         readStandaloneGet(remaining)?.let { return it }
-        val value = extractPrepared(input, interpolateGets(remaining), firstOnly)
+        val value = extractPrepared(input, interpolateGets(remaining), firstOnly, rawSource, baseUrl)
         simpleKeys.forEach { session.put(it, value) }
         return value
     }
 
-    private fun extractPrepared(input: RuleNode, prepared: String, firstOnly: Boolean): String {
-        // Some packs wrap a complete selector chain in template delimiters. Only unwrap
-        // a declarative chain. Never promote arbitrary expressions to executable code.
+    private fun extractPrepared(
+        input: RuleNode,
+        prepared: String,
+        firstOnly: Boolean,
+        rawSource: String = "",
+        baseUrl: String = "",
+    ): String {
+        // A whole `{{...}}` is one template expression. Declarative chains keep their old
+        // meaning; anything else is a sandboxed JS expression over the current content.
         val trimmed = prepared.trim()
-        val expression = if (trimmed.startsWith("{{") && trimmed.endsWith("}}")) {
-            val inner = trimmed.substring(2, trimmed.length - 2).trim()
-            if (inner.startsWith("@css:", true) || inner.startsWith("@xpath:", true) || isJsonRule(inner)) inner else trimmed
-        } else trimmed
+        val inner = if (trimmed.startsWith("{{") && trimmed.endsWith("}}")) {
+            trimmed.substring(2, trimmed.length - 2).trim()
+        } else {
+            null
+        }
+        val whole = inner?.takeIf { !it.contains("{{") && !it.contains("}}") }
+        val expression = if (whole != null) {
+            if (isDeclarativeTemplate(whole)) {
+                whole
+            } else {
+                // A field template that throws is an empty value, not a failed source. List
+                // scripts still report errors through selectWithScripts.
+                return try {
+                    evaluateScript(whole, rawSource.ifBlank { sourceText(input) }, baseUrl)
+                } catch (_: RuleFormatException) {
+                    ""
+                }
+            }
+        } else {
+            trimmed
+        }
         val (operator, branches) = splitCombine(expression)
-        if (branches.size == 1) return extractSingle(input, branches[0], firstOnly)
+        if (branches.size == 1) return extractSingle(input, branches[0], firstOnly, rawSource, baseUrl)
         val values = mutableListOf<String>()
         for (rawBranch in branches) {
             // Recurse so a later `||` branch may still contain `&&` / `%%`.
-            val value = extractInternal(input, rawBranch, firstOnly)
+            val value = try {
+                extractInternal(input, rawBranch, firstOnly, rawSource, baseUrl)
+            } catch (_: RuleFormatException) {
+                // An unsafe or malformed branch contributes nothing; `||` can still recover.
+                ""
+            }
             if (value.isEmpty()) continue
             values.add(value)
             if (operator == "||") break
@@ -192,15 +271,25 @@ class RuleInterpreter(
         return values.joinToString("\n")
     }
 
-    private fun extractSingle(input: RuleNode, rawBranch: String, firstOnly: Boolean): String {
+    private fun extractSingle(
+        input: RuleNode,
+        rawBranch: String,
+        firstOnly: Boolean,
+        rawSource: String = "",
+        baseUrl: String = "",
+    ): String {
         val parts = ContentReplacement.parseField(rawBranch)
         val baseRule = parts.baseRule
         if (baseRule.isBlank()) return ""
         var value = try {
-            when {
-                isJsonRule(baseRule) -> extractJson(input, baseRule, firstOnly)
-                XPathSubset.looksLikeXPath(baseRule) -> extractXPath(input, baseRule, firstOnly)
-                else -> extractCss(input, baseRule, firstOnly)
+            if (baseRule.contains("{{")) {
+                interpolateTemplate(input, baseRule, rawSource, baseUrl, firstOnly)
+            } else {
+                when {
+                    isJsonRule(baseRule) -> extractJson(input, baseRule, firstOnly)
+                    XPathSubset.looksLikeXPath(baseRule) -> extractXPath(input, baseRule, firstOnly)
+                    else -> extractCss(input, baseRule, firstOnly)
+                }
             }
         } catch (_: RuleFormatException) {
             ""
@@ -261,7 +350,12 @@ class RuleInterpreter(
     }
 
     /** Stores `@put:` assignments and removes them from the rule. */
-    private fun applyPuts(input: RuleNode, rule: String): Pair<String, List<String>> {
+    private fun applyPuts(
+        input: RuleNode,
+        rule: String,
+        rawSource: String = "",
+        baseUrl: String = "",
+    ): Pair<String, List<String>> {
         var current = rule
         val simpleKeys = mutableListOf<String>()
         for (match in putPattern.findAll(rule).toList().asReversed()) {
@@ -272,8 +366,12 @@ class RuleInterpreter(
                 val decoded = BoundedJson.parseOrNull(body.trim(), 16) as? JsonObject ?: continue
                 for ((key, element) in decoded) {
                     val valueRule = SafeJsonPath.text(element)
-                    val extracted = if (valueRule.isBlank()) "" else extractSingle(input, valueRule, firstOnly = false)
-                    session.put(key, if (extracted.isNotEmpty() || looksLikeRule(valueRule)) extracted else valueRule)
+                    val extracted = if (valueRule.isBlank()) {
+                        ""
+                    } else {
+                        extractSingle(input, valueRule, firstOnly = false, rawSource = rawSource, baseUrl = baseUrl)
+                    }
+                    session.put(key, if (extracted.isNotEmpty() || isExplicitRule(valueRule)) extracted else valueRule)
                 }
             } else if (inner.isNotEmpty()) {
                 simpleKeys.add(inner)
@@ -290,6 +388,92 @@ class RuleInterpreter(
         val match = getPattern.matchEntire(trimmed) ?: return null
         val value = session.get(match.groupValues[1].trim())
         return if (value.length <= maxOutput) value else ""
+    }
+
+    /**
+     * Replaces `{{...}}` segments in a text template. A nested declarative rule reads from the
+     * input; any other expression runs as sandboxed JS with the extracted prefix in `result`.
+     */
+    private fun interpolateTemplate(
+        input: RuleNode,
+        rule: String,
+        rawSource: String,
+        baseUrl: String,
+        firstOnly: Boolean,
+    ): String {
+        val matches = template.findAll(rule).toList()
+        if (matches.isEmpty()) return extractPrepared(input, rule, firstOnly, rawSource, baseUrl)
+        val prefixRaw = rule.substring(0, matches.first().range.first)
+        val prefix = prefixRaw.trim()
+        val extractedPrefix = if (prefix.isEmpty()) {
+            ""
+        } else {
+            try {
+                extractPrepared(input, prefix, firstOnly, rawSource, baseUrl)
+            } catch (_: RuleFormatException) {
+                ""
+            }
+        }
+        // A literal URL prefix such as `/book/` or `//cdn.example.com/` can look like an XPath
+        // selector. Only keep it as a rule when it actually extracted something or carries an
+        // explicit rule marker; otherwise it is literal text in the template.
+        val prefixIsRule = extractedPrefix.isNotEmpty() || isExplicitRule(prefix)
+        val base = if (prefixIsRule && prefix.isNotEmpty()) {
+            extractedPrefix
+        } else {
+            rawSource.ifBlank { sourceText(input) }
+        }
+        val output = StringBuilder()
+        if (prefix.isNotEmpty()) output.append(if (prefixIsRule) extractedPrefix else prefixRaw)
+        var cursor = matches.first().range.first
+        for (match in matches) {
+            output.append(rule, cursor, match.range.first)
+            val inner = match.groupValues[1].trim()
+            val rendered = when {
+                inner.isEmpty() -> ""
+                isDeclarativeTemplate(inner) -> extractPrepared(input, inner, firstOnly, rawSource, baseUrl)
+                else -> evaluateScript(inner, base, baseUrl)
+            }
+            output.append(rendered)
+            if (output.length > maxOutput) throw RuleFormatException("规则模板结果过大。")
+            cursor = match.range.last + 1
+        }
+        output.append(rule, cursor, rule.length)
+        if (output.length > maxOutput) throw RuleFormatException("规则模板结果过大。")
+        return output.toString()
+    }
+
+    private fun evaluateScript(script: String, result: String, baseUrl: String): String {
+        if (!ScriptSandbox.isSandboxed(script)) {
+            throw RuleFormatException("书源规则脚本依赖不支持的宿主接口，或超过沙箱限制。")
+        }
+        return try {
+            ScriptSandbox.evaluate(script, result, baseUrl = baseUrl, globals = session.snapshot())
+        } catch (error: RuleFormatException) {
+            throw error
+        } catch (error: IllegalStateException) {
+            throw RuleFormatException(error.message ?: "书源规则脚本没有跑完。")
+        }
+    }
+
+    private fun sourceText(input: RuleNode): String = when (input) {
+        is RuleNode.Html -> input.element.outerHtml()
+        is RuleNode.Json -> input.value?.toString().orEmpty()
+    }
+
+    private fun isDeclarativeTemplate(inner: String): Boolean {
+        val lower = inner.lowercase()
+        return lower.startsWith("@css:") || lower.startsWith("@xpath:") || lower.startsWith("@json:") ||
+            inner.startsWith("$.") || inner.startsWith("$[") || inner.startsWith("//")
+    }
+
+    private fun wholeScript(rule: String): String? {
+        val block = jsBlock.matchEntire(rule)
+        if (block != null) return block.groupValues[1].trim().takeIf { it.isNotEmpty() }
+        if (rule.startsWith("@js:", ignoreCase = true)) {
+            return rule.substring(4).trim().takeIf { it.isNotEmpty() }
+        }
+        return null
     }
 
     private fun splitCombine(rule: String): Pair<String?, List<String>> {
@@ -514,6 +698,8 @@ class RuleInterpreter(
 
         val putPattern = Regex("""@put:(\{[^}]*\})""", RegexOption.IGNORE_CASE)
         val getPattern = Regex("""@get:\{([^}]*)\}""", RegexOption.IGNORE_CASE)
+        val template = Regex("""\{\{([\s\S]*?)\}\}""")
+        val jsBlock = Regex("""^\s*<js>([\s\S]*)</js>\s*$""", RegexOption.IGNORE_CASE)
         val cssPrefix = Regex("""^@css:""", RegexOption.IGNORE_CASE)
         val jsonPrefix = Regex("""^@json:""", RegexOption.IGNORE_CASE)
         val bareAccessor = Regex("""^(?:text|ownText|textNodes|html|href|src|data-[\w-]+|aria-[\w-]+)$""")
@@ -522,15 +708,17 @@ class RuleInterpreter(
         val fixedLinkPrefix = Regex("""^(?:/(?!/)|https?://[a-zA-Z0-9.-]+(?::[0-9]{1,5})?/)""")
         val invalidLinkLiteral = Regex("""[{}<>\s\\\x00-\x1f]|##|@js:""", RegexOption.IGNORE_CASE)
 
-        fun looksLikeRule(value: String): Boolean {
-            val trimmed = value.trimStart().lowercase()
-            return trimmed.startsWith("@") ||
-                trimmed.startsWith("$") ||
-                trimmed.startsWith("/") ||
-                trimmed.startsWith("class.") ||
-                trimmed.startsWith("id.") ||
-                trimmed.startsWith("tag.") ||
-                trimmed.startsWith("text.")
+        fun isExplicitRule(value: String): Boolean {
+            val trimmed = value.trimStart()
+            val lower = trimmed.lowercase()
+            return lower.startsWith("@") ||
+                lower.startsWith("$.") ||
+                lower.startsWith("$[") ||
+                lower.startsWith("class.") ||
+                lower.startsWith("id.") ||
+                lower.startsWith("tag.") ||
+                lower.startsWith("text.") ||
+                (lower.startsWith("//") && XPathSubset.isSafe(trimmed))
         }
 
         fun <T> interleave(groups: List<List<T>>): List<T> {

@@ -7,6 +7,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SourceHealthTest {
+    @Test fun reviewRulesDoNotDiscardASource() {
+        val draft = SourceImport.parse(
+            """[{"bookSourceName":"示例","bookSourceUrl":"https://example.com","ruleReview":{"review":"x"}}]""",
+        )
+        assertEquals(1, draft.sources.size)
+        assertEquals("示例", draft.sources.single().name)
+    }
+
     @Test fun sourceImportBudgetAllowsHundredMegabytePackages() {
         assertEquals(100 * 1024 * 1024, SourceImport.MAX_BYTES)
         assertEquals(20 * 1024 * 1024, SourceImport.SUBSCRIPTION_MAX_BYTES)

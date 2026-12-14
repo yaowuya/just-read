@@ -5,6 +5,8 @@ import app.justread.domain.BookSource
 import app.justread.domain.ChapterMeta
 import app.justread.domain.ChangeSourceSettings
 import app.justread.domain.LibraryFile
+import app.justread.domain.Note
+import app.justread.domain.ReaderMark
 import app.justread.source.SearchHit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
@@ -33,7 +35,19 @@ internal data class SourceChange(val book: Book, val candidates: List<Candidate>
         else -> ChangeStatus.Missing
     }
 }
-internal data class ChangeSummary(val changed: Int, val failed: Int, val skipped: Int, val reasons: List<String> = emptyList())
+internal data class ChangeResult(
+    val book: Book?,
+    val unmigratedMarks: Int = 0,
+    val unmigratedNotes: Int = 0,
+)
+internal data class ChangeSummary(
+    val changed: Int,
+    val failed: Int,
+    val skipped: Int,
+    val reasons: List<String> = emptyList(),
+    val unmigratedMarks: Int = 0,
+    val unmigratedNotes: Int = 0,
+)
 
 /** 同一本书同时进行的换源搜索数；与发现搜索一致，既不按书源数创建协程，也不让单个慢源阻塞整轮。 */
 private const val SOURCE_CHANGE_WORKERS = 24
@@ -179,23 +193,162 @@ internal suspend fun planSourceChanges(
 /** Successful editions are committed independently, never rolled back by the next failed book. */
 internal suspend fun applySourceChanges(
     items: List<SourceChange>, apply: suspend (SourceChange, Candidate) -> Book?,
+): ChangeSummary = applySourceChangesReporting(items) { item, picked ->
+    apply(item, picked)?.let { ChangeResult(it) }
+}
+
+internal suspend fun applySourceChangesReporting(
+    items: List<SourceChange>, apply: suspend (SourceChange, Candidate) -> ChangeResult?,
 ): ChangeSummary {
     var changed = 0
+    var unmigratedMarks = 0
+    var unmigratedNotes = 0
     val failed = mutableListOf<String>()
     for (item in items) {
         currentCoroutineContext().ensureActive()
         val picked = item.candidates.firstOrNull() ?: continue
         try {
-            if (apply(item, picked) != null) changed++
+            val result = apply(item, picked)
+            if (result?.book != null) {
+                changed++
+                unmigratedMarks += result.unmigratedMarks
+                unmigratedNotes += result.unmigratedNotes
+            }
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { failed += "${item.book.title}：${e.message ?: "未换源"}" }
     }
-    return ChangeSummary(changed, failed.size, items.size - changed - failed.size, failed)
+    return ChangeSummary(
+        changed,
+        failed.size,
+        items.size - changed - failed.size,
+        failed,
+        unmigratedMarks,
+        unmigratedNotes,
+    )
+}
+
+internal data class ChapterAnnotationRebind(
+    val file: LibraryFile,
+    val unmigratedMarks: Int,
+    val unmigratedNotes: Int = 0,
+)
+internal data class MarkRebind(val marks: List<ReaderMark>, val unmigrated: Int)
+
+/**
+ * Moves the current chapter's notes and marks onto a new chapter identity and body.
+ *
+ * A note migrates only when its fingerprint or quote identifies one paragraph in the new body;
+ * an unverifiable note keeps its original anchor and is counted as unmigrated. A mark keeps its
+ * exact selection only when that selection is unique in one new paragraph (or its old paragraph
+ * fingerprint is unique); otherwise the original record is left intact and counted.
+ */
+internal fun LibraryFile.rebindChapterAnnotations(
+    bookId: String,
+    oldChapter: ChapterMeta,
+    oldChapterIndex: Int,
+    newChapter: ChapterMeta,
+    newChapterIndex: Int,
+    newSourceId: String?,
+    body: List<String>,
+): ChapterAnnotationRebind {
+    fun belongs(note: Note): Boolean = note.bookId == bookId && (
+        note.chapterId == oldChapter.id || (note.chapterId == null && note.chapterIndex == oldChapterIndex)
+        )
+    if (body.isEmpty()) {
+        return ChapterAnnotationRebind(
+            this,
+            marks.count { it.bookId == bookId && it.chapterId == oldChapter.id },
+            notes.count { belongs(it) },
+        )
+    }
+    val sourceId = newChapter.sourceId ?: newSourceId
+    var unmigratedNotes = 0
+    val mappedNotes = notes.map { note ->
+        if (!belongs(note)) {
+            note
+        } else {
+            val at = locateNoteParagraph(body, note)
+            if (at == null) {
+                unmigratedNotes++
+                note
+            } else {
+                note.copy(
+                    chapterIndex = newChapterIndex,
+                    chapterId = newChapter.id,
+                    sourceId = sourceId,
+                    paragraphIndex = at,
+                    characterOffset = note.characterOffset.coerceIn(0, body[at].length),
+                    paragraphFingerprint = ReaderMark.fingerprint(body[at]),
+                )
+            }
+        }
+    }
+    val rebound = rebindMarksForChapter(marks, bookId, oldChapter.id, newChapter, sourceId, body)
+    return ChapterAnnotationRebind(
+        copy(notes = mappedNotes, marks = rebound.marks),
+        rebound.unmigrated,
+        unmigratedNotes,
+    )
+}
+
+internal fun rebindMarksForChapter(
+    marks: List<ReaderMark>,
+    bookId: String,
+    oldChapterId: String,
+    newChapter: ChapterMeta,
+    newSourceId: String?,
+    body: List<String>,
+): MarkRebind {
+    if (body.isEmpty()) {
+        return MarkRebind(marks, marks.count { it.bookId == bookId && it.chapterId == oldChapterId })
+    }
+    val sourceId = newChapter.sourceId ?: newSourceId
+    var unmigrated = 0
+    val mapped = marks.map { mark ->
+        if (mark.bookId != bookId || mark.chapterId != oldChapterId) {
+            mark
+        } else {
+            val at = locateMarkParagraph(body, mark)
+            if (at == null) {
+                unmigrated++
+                mark
+            } else {
+                mark.copy(
+                    chapterId = newChapter.id,
+                    sourceId = sourceId,
+                    paragraphIndex = at,
+                    fingerprint = ReaderMark.fingerprint(body[at]),
+                )
+            }
+        }
+    }
+    return MarkRebind(mapped, unmigrated)
+}
+
+private fun locateNoteParagraph(body: List<String>, note: Note): Int? {
+    val fingerprint = note.paragraphFingerprint
+    if (!fingerprint.isNullOrBlank()) {
+        body.indices.filter { ReaderMark.fingerprint(body[it]) == fingerprint }.singleOrNull()?.let { return it }
+    }
+    val quote = note.quote.matchKey()
+    if (quote.isNotEmpty()) {
+        body.indices.filter { body[it].matchKey().contains(quote) }.singleOrNull()?.let { return it }
+    }
+    return null
+}
+
+private fun locateMarkParagraph(body: List<String>, mark: ReaderMark): Int? {
+    val quote = mark.selectedText
+    if (quote != null && ReaderMark.validSelection(quote)) {
+        body.indices.filter { ReaderMark.hasUniqueOccurrence(body[it], quote) }.singleOrNull()?.let { return it }
+    }
+    return body.indices.filter { ReaderMark.fingerprint(body[it]) == mark.fingerprint }.singleOrNull()
 }
 
 /** Keep the annotation's provenance. Its logical location can move, but old text is not new proof. */
 internal fun LibraryFile.rebindBook(
     current: Book, candidate: Book, target: Int, fetched: List<String>, position: Pair<Int, Int>, options: ChangeSourceSettings,
+    onUnmigrated: (Int) -> Unit = {},
 ): LibraryFile {
     require(fetched.isNotEmpty() && target in candidate.chapters.indices)
     val (paragraph, offset) = if (options.migrateReadingProgress) position else 0 to 0
@@ -218,11 +371,42 @@ internal fun LibraryFile.rebindBook(
     val mapped = notes.map { note ->
         if (note.bookId != current.id || !current.remote) return@map note
         val chapter = index.match(note.chapterIndex).index
-        if (chapter != target) return@map note.copy(chapterIndex = chapter)
+        val candidateChapter = candidate.chapters[chapter]
+        val sourceId = candidateChapter.sourceOf(candidate)
+        if (chapter != target) {
+            return@map note.copy(chapterIndex = chapter, chapterId = candidateChapter.id, sourceId = sourceId)
+        }
         val quote = note.quote.matchKey()
         val at = if (quote.isEmpty()) null else fetched.indices.singleOrNull { fetched[it].matchKey().contains(quote) }
         val line = at ?: note.paragraphIndex.coerceIn(fetched.indices)
-        note.copy(chapterIndex = chapter, paragraphIndex = line, characterOffset = note.characterOffset.coerceIn(0, fetched[line].length))
+        note.copy(
+            chapterIndex = chapter,
+            chapterId = candidateChapter.id,
+            sourceId = sourceId,
+            paragraphIndex = line,
+            characterOffset = note.characterOffset.coerceIn(0, fetched[line].length),
+            paragraphFingerprint = ReaderMark.fingerprint(fetched[line]),
+        )
     }
-    return copy(books = books.map { if (it.id == current.id) updated else it }, notes = mapped)
+    val oldChapter = current.chapters.getOrNull(current.chapterIndex)
+    val newChapter = updated.chapters[target]
+    // With progress migration off, target is chapter 0 while oldChapter is still the chapter the
+    // user was reading. Never search that chapter's marks in a different chapter's body.
+    val readingChapter = index.match(current.chapterIndex).index
+    val rebound = if (current.remote && oldChapter != null && options.migrateReadingProgress && readingChapter == target) {
+        rebindMarksForChapter(marks, current.id, oldChapter.id, newChapter, candidate.sourceId, fetched)
+    } else {
+        val pending = if (current.remote && oldChapter != null) {
+            marks.count { it.bookId == current.id && it.chapterId == oldChapter.id }
+        } else {
+            0
+        }
+        MarkRebind(marks, pending)
+    }
+    onUnmigrated(rebound.unmigrated)
+    return copy(
+        books = books.map { if (it.id == current.id) updated else it },
+        notes = mapped,
+        marks = rebound.marks,
+    )
 }

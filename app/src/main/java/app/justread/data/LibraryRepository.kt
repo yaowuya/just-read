@@ -22,6 +22,7 @@ import app.justread.rss.RssFeedParser
 import app.justread.rss.RssPage
 import app.justread.source.HealthVerdict
 import app.justread.source.RuleEngine
+import app.justread.source.RuleSession
 import app.justread.source.SourceHealth
 import app.justread.reader.textLength
 import app.justread.reader.localFraction
@@ -207,27 +208,56 @@ class LibraryRepository(
                 val book = file.books.find { it.id == bookId } ?: error("找不到这本书。")
                 val chapter = book.chapters.getOrNull(index) ?: error("没有这一章。")
                 if (chapter.volume && chapter.url == null) return@withLock listOf(chapter.title)
+                val sourceId = chapter.sourceId ?: book.sourceId
                 val cached = if (chapter.cached) readParagraphs(bookId, chapter.id) else emptyList()
-                if (cached.isNotEmpty() && (!refresh || book.sourceId == null)) return@withLock cached
+                if (cached.isNotEmpty() && (!refresh || sourceId == null)) return@withLock cached
                 if (!userInitiated && file.settings.wifiOnlyDownloads && !unmetered()) return@withLock emptyList()
-                if (book.sourceId == null) error("这一章只收录了目录，本机没有正文。")
-                val source = file.sources.find { it.url == book.sourceId && it.enabled }
+                if (sourceId == null) error("这一章只收录了目录，本机没有正文。")
+                val source = file.sources.find { it.url == sourceId && it.enabled }
                     ?: error("当前书源已停用或移除，可以换源或继续读已缓存正文。")
-                val body = queries.content(source, chapter, book.chapters.getOrNull(index + 1)?.url)
+                val bookSource = chapter.sourceId == null
+                val fetched = queries.content(
+                    source,
+                    chapter,
+                    book.chapters.getOrNull(index + 1)?.url,
+                    if (bookSource) book.sourceVariables else chapter.sourceVariables,
+                )
                 edit { latest ->
                     val current = latest.books.find { it.id == bookId }
-                    val currentChapter = current?.chapters?.getOrNull(index)
-                    if (current?.sourceId != book.sourceId || currentChapter?.id != chapter.id || currentChapter.url != chapter.url) {
+                        ?: error("目录已经变化，本次加载已取消。")
+                    val currentChapter = current.chapters.getOrNull(index)
+                    if (current.sourceId != book.sourceId || currentChapter?.id != chapter.id ||
+                        currentChapter.url != chapter.url || currentChapter.sourceId != chapter.sourceId
+                    ) {
                         error("目录已经变化，本次加载已取消。")
                     }
-                    writeParagraphs(bookId, chapter.id, body)
+                    writeParagraphs(bookId, chapter.id, fetched.paragraphs)
                     latest.copy(books = latest.books.map { saved ->
-                        if (saved.id != bookId) saved else saved.copy(chapters = saved.chapters.mapIndexed { at, meta ->
-                            if (at == index) meta.copy(cached = true, paragraphCount = body.size) else meta
-                        })
+                        if (saved.id != bookId) saved else saved.copy(
+                            chapters = saved.chapters.mapIndexed { at, meta ->
+                                if (at != index) {
+                                    meta
+                                } else {
+                                    meta.copy(
+                                        cached = true,
+                                        paragraphCount = fetched.paragraphs.size,
+                                        sourceVariables = if (bookSource) {
+                                            meta.sourceVariables
+                                        } else {
+                                            RuleSession(meta.sourceVariables + fetched.variables).snapshot()
+                                        },
+                                    )
+                                }
+                            },
+                            sourceVariables = if (bookSource) {
+                                RuleSession(current.sourceVariables + fetched.variables).snapshot()
+                            } else {
+                                saved.sourceVariables
+                            },
+                        )
                     })
                 }
-                body
+                fetched.paragraphs
             }
         }
 
@@ -243,7 +273,7 @@ class LibraryRepository(
                     it.paragraphIndex == paragraphIndex && it.characterOffset == offset }) return@edit file
             val note = Note(id = nextId("note"), bookId = bookId, chapterIndex = chapterIndex, paragraphIndex = paragraphIndex,
                 quote = quote.ifBlank { raw }.take(240), body = body.take(2000), createdAt = clock(), characterOffset = offset,
-                chapterId = chapter.id, sourceId = book.sourceId, paragraphFingerprint = ReaderMark.fingerprint(raw))
+                chapterId = chapter.id, sourceId = chapter.sourceOf(book), paragraphFingerprint = ReaderMark.fingerprint(raw))
             file.commitNote(note, draftKey)
         }
 
@@ -592,7 +622,12 @@ class LibraryRepository(
                 val index = matchEdition(current, candidate).index
                 val chapter = candidate.chapters[index]
                 if (chapter.canLoadSourceChapter()) {
-                    queries.content(source, chapter, candidate.chapters.getOrNull(index + 1)?.url).sumOf { it.length }
+                    queries.content(
+                        source,
+                        chapter,
+                        candidate.chapters.getOrNull(index + 1)?.url,
+                        candidate.sourceVariables,
+                    ).paragraphs.sumOf { it.length }
                 } else 0
             }, progress = progress, onPreview = onPreview, skip = skip, onSourceDone = onSourceDone)
     }
@@ -601,14 +636,20 @@ class LibraryRepository(
         val file = _state.value.file
         val original = file.books.find { it.id == bookId } ?: error("找不到这本书。")
         val source = file.sources.find { it.url == hit.sourceUrl && it.enabled } ?: error("当前书源未启用。")
-        return applyChange(original, Candidate(source, queries.catalog(source, hit, clock())), mode, file.changeSource, confirm)
+        return applyChange(
+            original,
+            Candidate(source, queries.catalog(source, hit, clock())),
+            mode,
+            file.changeSource,
+            confirm,
+        )?.book
     }
 
     /** 校验目标正文并提交换源；低置信时等待用户确认，拒绝或取消均不进入写入阶段。 */
     internal suspend fun applyChange(original: Book, picked: Candidate, mode: String,
         options: app.justread.domain.ChangeSourceSettings, confirm: ConfirmChapter,
         compare: ConfirmChapterComparison? = null,
-    ): Book? = withContext(Dispatchers.IO) {
+    ): ChangeResult? = withContext(Dispatchers.IO) {
         val (source, candidate) = picked
         check(mode in setOf("book", "chapter", "copy") && candidate.sourceId == source.url && source.url != original.sourceId)
         fun checked(file: LibraryFile): Book {
@@ -632,7 +673,7 @@ class LibraryRepository(
                 compare(chapterComparison(current, candidate, index, paragraph, body, reset))
             }
         val (index, fetched) = prepareSourceChapter(start, candidate, confirm, compare = confirmFetched) { target, nextUrl ->
-            queries.content(source, target, nextUrl)
+            queries.content(source, target, nextUrl, candidate.sourceVariables).paragraphs
         } ?: return@withContext null
         val target = candidate.chapters[index]
         // 对话框不持锁。提交前重新校验书籍和书源，并按最新的本地进度定位。
@@ -643,16 +684,39 @@ class LibraryRepository(
             val current = checked(file)
             val mapped = if (reset) 0 to 0 else mapPosition(current, fetched)
             currentCoroutineContext().ensureActive()
+            var unmigratedMarks = 0
+            var unmigratedNotes = 0
             val next = when (mode) {
                 "chapter" -> {
                     check(current.remote) { "本地书不支持只换一章。" }
                     val chapter = current.chapters[current.chapterIndex]
                     check(!chapter.locked && !chapter.volume) { "本章不支持替换。" }
-                    val replacement = chapter.copy(id = nextId("chapter"), cached = true, paragraphCount = fetched.size)
-                    val updated = current.copy(chapters = current.chapters.map { if (it.id == chapter.id) replacement else it },
-                        paragraphIndex = mapped.first, characterOffset = mapped.second,
-                        chapterFraction = paragraphFraction(fetched, mapped.first, mapped.second))
-                    insert(file, updated, mapOf(replacement.id to fetched))
+                    val replacement = chapter.copy(
+                        id = nextId("chapter"),
+                        cached = true,
+                        paragraphCount = fetched.size,
+                        url = target.url,
+                        sourceId = source.url,
+                        sourceVariables = RuleSession(candidate.sourceVariables).snapshot(),
+                    )
+                    val updated = current.copy(
+                        chapters = current.chapters.map { if (it.id == chapter.id) replacement else it },
+                        paragraphIndex = mapped.first,
+                        characterOffset = mapped.second,
+                        chapterFraction = paragraphFraction(fetched, mapped.first, mapped.second),
+                    )
+                    val rebound = insert(file, updated, mapOf(replacement.id to fetched)).rebindChapterAnnotations(
+                        bookId = current.id,
+                        oldChapter = chapter,
+                        oldChapterIndex = current.chapterIndex,
+                        newChapter = replacement,
+                        newChapterIndex = current.chapterIndex,
+                        newSourceId = source.url,
+                        body = fetched,
+                    )
+                    unmigratedMarks = rebound.unmigratedMarks
+                    unmigratedNotes = rebound.unmigratedNotes
+                    rebound.file
                 }
                 "copy" -> {
                     check(file.books.none { it.sourceId == source.url && it.url == candidate.url && it.inShelf }) { "这个版本已经在书架上。" }
@@ -662,7 +726,15 @@ class LibraryRepository(
                     insert(file, copy, mapOf(target.id to fetched))
                 }
                 else -> {
-                    val updated = file.rebindBook(current, candidate, index, fetched, mapped, options)
+                    val updated = file.rebindBook(
+                        current,
+                        candidate,
+                        index,
+                        fetched,
+                        mapped,
+                        options,
+                        onUnmigrated = { unmigratedMarks = it },
+                    )
                     if (!options.deleteCachedChapters) writeParagraphs(current.id, target.id, fetched)
                     updated
                 }
@@ -672,7 +744,11 @@ class LibraryRepository(
             if (mode == "book" && options.deleteCachedChapters && current.remote) {
                 current.chapters.filter { it.cached }.forEach { AtomicFile(chapterFile(current.id, it.id)).delete() }
             }
-            if (mode == "copy") next.books.first() else next.books.first { it.id == current.id }
+            ChangeResult(
+                book = if (mode == "copy") next.books.first() else next.books.first { it.id == current.id },
+                unmigratedMarks = unmigratedMarks,
+                unmigratedNotes = unmigratedNotes,
+            )
         }
     }
 
@@ -691,8 +767,28 @@ class LibraryRepository(
             val updated = edition.copy(id = bookId, tocCount = original.tocCount, addedAt = original.addedAt,
                 chapterIndex = index, paragraphIndex = mapped.first, characterOffset = mapped.second,
                 chapterFraction = paragraphFraction(body, mapped.first, mapped.second), lastOpenedAt = original.lastOpenedAt,
-                pinned = original.pinned, groupIds = original.groupIds, finished = original.finished, inShelf = true)
-            file.copy(books = file.books.map { if (it.id == bookId) updated else it }) to updated
+                pinned = original.pinned, groupIds = original.groupIds, finished = original.finished, inShelf = true,
+                sourceVariables = emptyMap())
+            val oldChapter = original.chapters.getOrNull(original.chapterIndex)
+            val rebound = if (oldChapter == null) {
+                ChapterAnnotationRebind(file, 0)
+            } else {
+                val newChapter = updated.chapters[index]
+                file.rebindChapterAnnotations(
+                    bookId = bookId,
+                    oldChapter = oldChapter,
+                    oldChapterIndex = original.chapterIndex,
+                    newChapter = newChapter,
+                    newChapterIndex = index,
+                    newSourceId = newChapter.sourceOf(updated),
+                    body = body,
+                )
+            }
+            file.copy(
+                books = file.books.map { if (it.id == bookId) updated else it },
+                notes = rebound.file.notes,
+                marks = rebound.file.marks,
+            ) to updated
         }
     }
 

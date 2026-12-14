@@ -87,12 +87,17 @@ object ScriptSandbox {
             }
             cx.putThreadLocal("deadline", System.nanoTime() + TIME_BUDGET_MS * 1_000_000L)
             val encoded = jsonString(program)
+            // Serialise arrays and objects as JSON so list rules can hand rows to the caller.
+            val wrapper = "(function(){var v=eval($encoded);" +
+                "if(v===null||v===undefined)return '';" +
+                "if(typeof v==='object'){try{return JSON.stringify(v)}catch(e){return String(v)}}" +
+                "return String(v)})()"
             val value = try {
-                cx.evaluateString(scope, "eval($encoded)", "source-rule", 1, null)
+                cx.evaluateString(scope, wrapper, "source-rule", 1, null)
             } catch (error: IllegalStateException) {
                 throw error
-            } catch (_: Exception) {
-                error("书源脚本没有跑完。")
+            } catch (error: Exception) {
+                error("书源脚本没有跑完：${error.message ?: error.javaClass.simpleName}")
             }
             val text = when {
                 value == null || value is Undefined -> ""

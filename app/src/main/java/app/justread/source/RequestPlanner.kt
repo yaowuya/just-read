@@ -14,13 +14,16 @@ data class SourceRequest(
     val headers: Map<String, String> = emptyMap(),
     val body: ByteArray? = null,
     val charset: Charset = Charsets.UTF_8,
+    /** Declared retry count after the first attempt, or null to use the caller's default. */
+    val retry: Int? = null,
 )
 
 /**
  * Compiles source templates into requests without doing any I/O.
  *
  * A template is a URL with `{{name}}` slots, optionally followed by `,{...}` request options
- * (`method`, `body`, `headers`, `charset`). Slots are filled from the call's variables, never
+ * (`method`, `body`, `headers`, `charset`, `retry`). A URL segment such as `<1,2,3>` selects one
+ * alternative by the request's `page` variable. Slots are filled from the call's variables, never
  * evaluated as expressions.
  */
 object RequestPlanner {
@@ -44,6 +47,7 @@ object RequestPlanner {
     private val plainName = Regex("""^[A-Za-z_$][\w$]*$""")
     private val jsBlock = Regex("""^\s*<js>([\s\S]*)</js>\s*$""", RegexOption.IGNORE_CASE)
     private val hostBridge = Regex("""@webjs:|<webjs>""", RegexOption.IGNORE_CASE)
+    private val pageChoices = Regex("""<([^<>]+)>""")
 
     fun plan(
         sourceUrl: String,
@@ -63,10 +67,17 @@ object RequestPlanner {
                 SourceTransportException.Kind.UNSUPPORTED,
                 "暂不支持请求编码 ${SourceCharset.normalize(declaredCharset)}。",
             )
-        val expandedUrl = expand(urlTemplate, sourceUrl, variables, encodeForUrl = true, charset)
+        val expandedUrl = expand(
+            selectPage(urlTemplate, variables["page"]),
+            sourceUrl,
+            variables,
+            encodeForUrl = true,
+            charset,
+        )
         val url = RuleEngine.absUrl(sourceUrl, expandedUrl)
             ?: throw SourceTransportException(SourceTransportException.Kind.INVALID_URL, "书源请求地址无效。")
         val method = text(options["method"]).ifEmpty { "GET" }.uppercase()
+        val retry = text(options["retry"]).toIntOrNull()?.coerceIn(0, 3)
         if (method !in setOf("GET", "POST", "HEAD")) {
             throw SourceTransportException(SourceTransportException.Kind.UNSUPPORTED, "暂不支持 HTTP $method。")
         }
@@ -110,7 +121,19 @@ object RequestPlanner {
                 }
             }
         }
-        return SourceRequest(url, method, validateHeaders(headers), body, charset)
+        return SourceRequest(url, method, validateHeaders(headers), body, charset, retry)
+    }
+
+    /**
+     * Picks one `<a,b,c>` URL alternative by the one-based page number, clamping to the last
+     * entry. A missing or non-numeric page selects the first alternative.
+     */
+    private fun selectPage(template: String, page: String?): String {
+        val match = pageChoices.find(template) ?: return template
+        val choices = match.groupValues[1].split(',').map { it.trim() }
+        if (choices.isEmpty()) return template
+        val index = ((page?.toIntOrNull() ?: 1).coerceAtLeast(1) - 1).coerceAtMost(choices.lastIndex)
+        return template.replaceRange(match.range, choices[index])
     }
 
     /** Replaces `{{name}}` slots with request variables. */
@@ -142,6 +165,12 @@ object RequestPlanner {
         if (!text.startsWith("@js:", ignoreCase = true)) return null
         if (hostBridge.containsMatchIn(text)) return null
         return text.substring(4).trim().takeIf { it.isNotEmpty() }
+    }
+
+    /** Option names a request template declares after its trailing `,{...}` block. */
+    fun optionKeys(template: String): Set<String> {
+        if (requestScript(template) != null) return emptySet()
+        return splitOptions(template).second?.keys.orEmpty()
     }
 
     /** Static request headers declared by the source, with names in lower case. */

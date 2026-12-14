@@ -37,18 +37,37 @@ data class SearchHit(
     val latestChapter: String = "",
 )
 
-class RuleSession {
+class RuleSession(initial: Map<String, String> = emptyMap()) {
     private val values = linkedMapOf<String, String>()
+
+    init {
+        // Stored variables are untrusted input: keep only entries this session could write.
+        for ((key, value) in initial) {
+            val normalized = key.trim()
+            if (normalized.isEmpty() || normalized.length > MAX_KEY || value.length > MAX_VALUE) continue
+            if (normalized !in values && values.size >= MAX_ENTRIES) break
+            values[normalized] = value
+        }
+    }
 
     fun get(key: String): String = values[key.trim()] ?: ""
 
+    /** A read-only copy for script globals and for carrying values across rule stages. */
+    fun snapshot(): Map<String, String> = values.toMap()
+
     fun put(key: String, value: String) {
         val normalized = key.trim()
-        if (normalized.isEmpty() || normalized.length > 64 || value.length > 4096) {
+        if (normalized.isEmpty() || normalized.length > MAX_KEY || value.length > MAX_VALUE) {
             error("规则变量超出安全限制。")
         }
-        if (normalized !in values && values.size >= 32) error("规则变量数量超出安全限制。")
+        if (normalized !in values && values.size >= MAX_ENTRIES) error("规则变量数量超出安全限制。")
         values[normalized] = value
+    }
+
+    private companion object {
+        const val MAX_ENTRIES = 32
+        const val MAX_KEY = 64
+        const val MAX_VALUE = 4096
     }
 }
 
@@ -64,10 +83,13 @@ data class RemoteChapter(
 data class SearchOptions(
     /** The address the response actually came from, used to resolve relative links. */
     val pageUrl: String? = null,
-    /** When set, hits whose title does not contain it are dropped (`checkKeyWord`). */
-    val keyword: String? = null,
-    /** A safe regex a discovered book address must match (`bookUrlPattern`). */
+    /**
+     * `bookUrlPattern`: when the final search address matches, the response is a detail page,
+     * not a result list. It is not a per-hit URL filter.
+     */
     val urlPattern: String? = null,
+    /** `ruleBookInfo`, used by the detail-page fallback. */
+    val infoRules: JsonObject? = null,
 )
 
 /** Descriptive fields one detail page can provide. */
@@ -132,40 +154,119 @@ object RuleEngine {
     fun field(rules: JsonObject?, key: String): String =
         (rules?.get(key) as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
 
+    /** Legado's `checkKeyWord` is a plain health-check probe, not a search-result filter. */
+    fun checkKeyword(rawJson: String): String? {
+        val value = field(ruleObject(rawJson, "ruleSearch"), "checkKeyWord")
+        return value.takeIf {
+            it.isNotBlank() && !it.contains("http") && !it.contains("::") &&
+                !it.contains("++") && !it.contains("--")
+        }
+    }
+
     fun search(
         html: String,
         sourceUrl: String,
         sourceName: String,
         rules: JsonObject?,
         options: SearchOptions = SearchOptions(),
+        session: RuleSession = RuleSession(),
     ): List<SearchHit> {
-        val listRule = field(rules, "bookList").ifEmpty { return emptyList() }
-        val baseUrl = options.pageUrl ?: sourceUrl
-        val root = root(html, listOf(listRule) + SEARCH_FIELDS.map { field(rules, it) })
-        val items = RuleInterpreter().select(root, listRule)
-        val pattern = options.urlPattern?.takeIf { SafeRegex.isSafe(it) }?.let { Regex(it) }
+        val pageUrl = options.pageUrl ?: sourceUrl
+        val detailPattern = options.urlPattern?.takeIf { SafeRegex.isSafe(it) }?.let { Regex(it) }
+        // Legado 用 bookUrlPattern 判断“搜索地址被带到了详情页”，不是过滤每条命中的链接。
+        if (detailPattern?.matches(pageUrl) == true) {
+            return listOfNotNull(detailHit(html, pageUrl, sourceUrl, sourceName, options.infoRules, session))
+        }
+        val rawListRule = field(rules, "bookList").trimStart()
+        val reversed = rawListRule.startsWith("-")
+        val listRule = rawListRule.removePrefix("-").removePrefix("+").trim()
+        if (listRule.isEmpty()) {
+            return if (detailPattern == null) {
+                listOfNotNull(detailHit(html, pageUrl, sourceUrl, sourceName, options.infoRules, session))
+            } else emptyList()
+        }
+        val interpreter = RuleInterpreter(session)
+        // A scripted list gets its rows from the raw body. JSONPath field rules describe those
+        // rows, not the page, so do not make root() parse an HTML search page as JSON first.
+        val root = if (interpreter.isWholeScriptRule(listRule)) {
+            RuleNode.Html(document(html))
+        } else {
+            root(html, listOf(listRule) + SEARCH_FIELDS.map { field(rules, it) })
+        }
+        val selected = interpreter.selectWithScripts(root, listRule, rawSource = html, baseUrl = pageUrl)
+        val items = if (reversed) selected.asReversed() else selected
         val hits = items.mapNotNull { element ->
-            val session = RuleInterpreter()
-            val name = bookName(session.extractFirst(element, field(rules, "name"))).trim()
-            val bookUrl = absUrl(baseUrl, session.extractBookUrl(element, field(rules, "bookUrl")))
+            val name = bookName(
+                interpreter.extractWithScripts(element, field(rules, "name"), firstOnly = true, baseUrl = pageUrl),
+            ).trim()
+            val bookUrl = absUrl(pageUrl, interpreter.extractBookUrl(element, field(rules, "bookUrl"), baseUrl = pageUrl))
             if (name.isEmpty() || bookUrl == null || !sameOrigin(sourceUrl, bookUrl)) return@mapNotNull null
-            if (pattern != null && !pattern.containsMatchIn(bookUrl)) return@mapNotNull null
             SearchHit(
                 sourceUrl = sourceUrl,
                 sourceName = sourceName,
                 name = name,
-                author = bookAuthor(session.extractFirst(element, field(rules, "author"))).trim().ifEmpty { "佚名" },
+                author = bookAuthor(
+                    interpreter.extractWithScripts(element, field(rules, "author"), firstOnly = true, baseUrl = pageUrl),
+                ).trim().ifEmpty { "佚名" },
                 bookUrl = bookUrl,
-                intro = session.extract(element, field(rules, "intro")).trim(),
-                coverUrl = absUrl(baseUrl, session.extractFirst(element, field(rules, "coverUrl"))),
-                category = kindList(session.extract(element, field(rules, "kind"))),
-                wordCount = shortLabel(session.extractFirst(element, field(rules, "wordCount")), 40),
-                latestChapter = shortLabel(session.extractFirst(element, field(rules, "lastChapter")), 120),
+                intro = interpreter.extractWithScripts(element, field(rules, "intro"), baseUrl = pageUrl).trim(),
+                coverUrl = absUrl(
+                    pageUrl,
+                    interpreter.extractWithScripts(element, field(rules, "coverUrl"), firstOnly = true, baseUrl = pageUrl),
+                ),
+                category = kindList(interpreter.extractWithScripts(element, field(rules, "kind"), baseUrl = pageUrl)),
+                wordCount = shortLabel(
+                    interpreter.extractWithScripts(element, field(rules, "wordCount"), firstOnly = true, baseUrl = pageUrl),
+                    40,
+                ),
+                latestChapter = shortLabel(
+                    interpreter.extractWithScripts(element, field(rules, "lastChapter"), firstOnly = true, baseUrl = pageUrl),
+                    120,
+                ),
             )
         }.distinctBy { it.bookUrl }
-        val keyword = options.keyword?.trim()
-        if (keyword.isNullOrEmpty()) return hits
-        return hits.filter { it.name.contains(keyword, ignoreCase = true) }
+        if (hits.isEmpty() && detailPattern == null) {
+            return listOfNotNull(detailHit(html, pageUrl, sourceUrl, sourceName, options.infoRules, session))
+        }
+        return hits
+    }
+
+    /**
+     * A search response that is already a detail page; returns null when the rules cannot name it.
+     * A zero-result search page can share a URL shape with a detail page, so an incompatible
+     * info rule must yield an empty result instead of failing the whole source.
+     */
+    private fun detailHit(
+        html: String,
+        pageUrl: String,
+        sourceUrl: String,
+        sourceName: String,
+        infoRules: JsonObject?,
+        session: RuleSession,
+    ): SearchHit? = try {
+        if (infoRules == null || !sameOrigin(sourceUrl, pageUrl)) {
+            null
+        } else {
+            val info = infoFields(html, pageUrl, infoRules, session)
+            if (info.name.isBlank()) {
+                null
+            } else {
+                SearchHit(
+                    sourceUrl = sourceUrl,
+                    sourceName = sourceName,
+                    name = info.name,
+                    author = info.author.ifBlank { "佚名" },
+                    bookUrl = pageUrl,
+                    intro = info.intro,
+                    coverUrl = info.coverUrl,
+                    category = info.kind,
+                    wordCount = info.wordCount,
+                    latestChapter = info.lastChapter,
+                )
+            }
+        }
+    } catch (_: RuleFormatException) {
+        null
     }
 
     /** `次数/毫秒` or a single number meaning that many requests per second; 0 means unlimited. */
@@ -179,29 +280,47 @@ object RuleEngine {
         return (window / times).coerceIn(0, 5_000)
     }
 
-    fun tocUrl(html: String, pageUrl: String, rules: JsonObject?): String {
+    fun tocUrl(
+        html: String,
+        pageUrl: String,
+        rules: JsonObject?,
+        session: RuleSession = RuleSession(),
+    ): String {
         val rule = field(rules, "tocUrl")
         if (rule.isEmpty()) return pageUrl
         val root = root(html, listOf(rule, field(rules, "name"), field(rules, "intro")))
-        val link = RuleInterpreter().extractWithScripts(root, rule, rawSource = html, firstOnly = true)
+        val link = RuleInterpreter(session).extractWithScripts(
+            root,
+            rule,
+            rawSource = html,
+            firstOnly = true,
+            baseUrl = pageUrl,
+        )
         return absUrl(pageUrl, link) ?: pageUrl
     }
 
-    fun infoName(html: String, pageUrl: String, rules: JsonObject?): String =
-        infoFields(html, pageUrl, rules).name
+    fun infoName(html: String, pageUrl: String, rules: JsonObject?, session: RuleSession = RuleSession()): String =
+        infoFields(html, pageUrl, rules, session).name
 
-    fun infoIntro(html: String, pageUrl: String, rules: JsonObject?): String =
-        infoFields(html, pageUrl, rules).intro
+    fun infoIntro(html: String, pageUrl: String, rules: JsonObject?, session: RuleSession = RuleSession()): String =
+        infoFields(html, pageUrl, rules, session).intro
 
     /** Reads every descriptive field one detail page offers. */
-    fun infoFields(html: String, pageUrl: String, rules: JsonObject?): BookInfo {
+    fun infoFields(
+        html: String,
+        pageUrl: String,
+        rules: JsonObject?,
+        session: RuleSession = RuleSession(),
+    ): BookInfo {
         if (rules == null) return BookInfo()
         val root = root(html, rules.values.mapNotNull { (it as? JsonPrimitive)?.contentOrNull })
-        val interpreter = RuleInterpreter()
+        val interpreter = RuleInterpreter(session)
         val init = field(rules, "init")
         val scoped = if (init.isNotEmpty() && !scriptMarkers.containsMatchIn(init)) interpreter.scope(root, init) else root
-        fun first(key: String): String = interpreter.extractWithScripts(scoped, field(rules, key), rawSource = html, firstOnly = true)
-        fun all(key: String): String = interpreter.extractWithScripts(scoped, field(rules, key), rawSource = html)
+        fun first(key: String): String =
+            interpreter.extractWithScripts(scoped, field(rules, key), rawSource = html, firstOnly = true, baseUrl = pageUrl)
+        fun all(key: String): String =
+            interpreter.extractWithScripts(scoped, field(rules, key), rawSource = html, baseUrl = pageUrl)
         return BookInfo(
             name = bookName(first("name")),
             author = bookAuthor(first("author")),
@@ -217,28 +336,48 @@ object RuleEngine {
     /** True when the source marks its catalog as newest-first with a leading `-`. */
     fun tocReversed(rules: JsonObject?): Boolean = field(rules, "chapterList").trimStart().startsWith("-")
 
-    fun chapters(html: String, pageUrl: String, sourceUrl: String, rules: JsonObject?): List<RemoteChapter> {
+    fun chapters(
+        html: String,
+        pageUrl: String,
+        sourceUrl: String,
+        rules: JsonObject?,
+        session: RuleSession = RuleSession(),
+    ): List<RemoteChapter> {
         val rawListRule = field(rules, "chapterList")
         val reversed = rawListRule.trimStart().startsWith("-")
         val listRule = rawListRule.trimStart().removePrefix("-").removePrefix("+").trim().ifEmpty { "a" }
         val nameRule = field(rules, "chapterName").ifEmpty { "@text" }
         val urlRule = field(rules, "chapterUrl").ifEmpty { "@href" }
-        val root = root(html, listOf(listRule, nameRule, urlRule))
-        val items = RuleInterpreter().select(root, listRule)
+        val interpreter = RuleInterpreter(session)
+        // Script rows may carry JSONPath fields while the catalog page itself is HTML.
+        val root = if (interpreter.isWholeScriptRule(listRule)) {
+            RuleNode.Html(document(html))
+        } else {
+            root(html, listOf(listRule, nameRule, urlRule))
+        }
+        val items = interpreter.selectWithScripts(root, listRule, rawSource = html, baseUrl = pageUrl)
         if (items.size > MAX_CHAPTERS) error("目录超过 $MAX_CHAPTERS 章，已拒绝而不是截断。")
         val unique = LinkedHashMap<String, RemoteChapter>()
         for (element in items) {
-            val session = RuleInterpreter()
-            val title = session.extractFirst(element, nameRule).trim()
+            val title = interpreter.extractWithScripts(element, nameRule, firstOnly = true, baseUrl = pageUrl).trim()
             if (title.isEmpty()) continue
-            val url = absUrl(pageUrl, session.extractFirst(element, urlRule))
+            val url = absUrl(
+                pageUrl,
+                interpreter.extractWithScripts(element, urlRule, firstOnly = true, baseUrl = pageUrl),
+            )
             if (url != null && !sameOrigin(sourceUrl, url)) continue
             val chapter = RemoteChapter(
                 title = title,
                 url = url,
-                vip = flag(session.extractFirst(element, field(rules, "isVip"))),
-                paid = flag(session.extractFirst(element, field(rules, "isPay"))),
-                volume = flag(session.extractFirst(element, field(rules, "isVolume"))),
+                vip = flag(
+                    interpreter.extractWithScripts(element, field(rules, "isVip"), firstOnly = true, baseUrl = pageUrl),
+                ),
+                paid = flag(
+                    interpreter.extractWithScripts(element, field(rules, "isPay"), firstOnly = true, baseUrl = pageUrl),
+                ),
+                volume = flag(
+                    interpreter.extractWithScripts(element, field(rules, "isVolume"), firstOnly = true, baseUrl = pageUrl),
+                ),
             )
             val key = url?.substringBefore('#') ?: "volume:${unique.size}:$title"
             if (!unique.containsKey(key)) unique[key] = chapter
@@ -261,16 +400,23 @@ object RuleEngine {
         rules: JsonObject?,
         chapterTitle: String = "",
         applyReplaceRegex: Boolean = true,
+        session: RuleSession = RuleSession(),
     ): List<String> = ContentNormalizer.normalize(
-        pageParagraphs(html, pageUrl, rules, applyReplaceRegex),
+        pageParagraphs(html, pageUrl, rules, applyReplaceRegex, session),
         chapterTitle,
     )
 
     /** Raw paragraphs of one content page, before chapter-level cleanup. */
-    fun pageParagraphs(html: String, pageUrl: String, rules: JsonObject?, applyReplaceRegex: Boolean = false): List<String> {
+    fun pageParagraphs(
+        html: String,
+        pageUrl: String,
+        rules: JsonObject?,
+        applyReplaceRegex: Boolean = false,
+        session: RuleSession = RuleSession(),
+    ): List<String> {
         val rule = field(rules, "content").ifEmpty { "@CSS:body@html" }
         val root = root(html, listOf(rule, field(rules, "title"), field(rules, "nextContentUrl")))
-        val extracted = RuleInterpreter().extractWithScripts(root, rule, rawSource = html)
+        val extracted = RuleInterpreter(session).extractWithScripts(root, rule, rawSource = html, baseUrl = pageUrl)
         val selectorPart = rule.substringBefore("##").trim()
         val looksLikeHtml = selectorPart.endsWith("@html", ignoreCase = true) ||
             htmlTag.containsMatchIn(rule) ||
@@ -302,20 +448,55 @@ object RuleEngine {
         ContentNormalizer.normalize(applyReplaceRegex(paragraphs, rules), chapterTitle)
 
     /** The title a content page declares for itself, or an empty string. */
-    fun contentTitle(html: String, pageUrl: String, rules: JsonObject?): String {
+    fun contentTitle(
+        html: String,
+        pageUrl: String,
+        rules: JsonObject?,
+        session: RuleSession = RuleSession(),
+    ): String {
         val rule = field(rules, "title")
         if (rule.isBlank()) return ""
         val root = root(html, listOf(rule, field(rules, "content")))
-        return RuleInterpreter().extractWithScripts(root, rule, rawSource = html, firstOnly = true).trim()
+        return RuleInterpreter(session).extractWithScripts(
+            root,
+            rule,
+            rawSource = html,
+            firstOnly = true,
+            baseUrl = pageUrl,
+        ).trim()
     }
 
     /** The first valid next-page link of a content page, or null when paging ends. */
-    fun nextContentUrl(html: String, pageUrl: String, sourceUrl: String, rules: JsonObject?): String? =
-        paginationLinks(html, pageUrl, sourceUrl, field(rules, "nextContentUrl"), firstPage = true).firstOrNull()
+    fun nextContentUrl(
+        html: String,
+        pageUrl: String,
+        sourceUrl: String,
+        rules: JsonObject?,
+        session: RuleSession = RuleSession(),
+    ): String? = paginationLinks(
+        html,
+        pageUrl,
+        sourceUrl,
+        field(rules, "nextContentUrl"),
+        firstPage = true,
+        session = session,
+    ).firstOrNull()
 
     /** The first valid next-page link of a catalog page, or null when paging ends. */
-    fun nextTocUrl(html: String, pageUrl: String, sourceUrl: String, rules: JsonObject?): String? =
-        paginationLinks(html, pageUrl, sourceUrl, field(rules, "nextTocUrl"), firstPage = true).firstOrNull()
+    fun nextTocUrl(
+        html: String,
+        pageUrl: String,
+        sourceUrl: String,
+        rules: JsonObject?,
+        session: RuleSession = RuleSession(),
+    ): String? = paginationLinks(
+        html,
+        pageUrl,
+        sourceUrl,
+        field(rules, "nextTocUrl"),
+        firstPage = true,
+        session = session,
+    ).firstOrNull()
 
     /**
      * Same-origin page links a paging rule produced, in rule order and without duplicates.
@@ -330,10 +511,17 @@ object RuleEngine {
         rule: String,
         firstPage: Boolean,
         boundary: String? = null,
+        session: RuleSession = RuleSession(),
     ): List<String> {
         if (rule.isBlank()) return emptyList()
         val root = root(html, listOf(rule))
-        val value = RuleInterpreter().extractWithScripts(root, rule, rawSource = html, firstOnly = !firstPage)
+        val value = RuleInterpreter(session).extractWithScripts(
+            root,
+            rule,
+            rawSource = html,
+            firstOnly = !firstPage,
+            baseUrl = pageUrl,
+        )
         var values = value.split('\n')
         val trimmed = value.trimStart()
         if (trimmed.startsWith("[")) {
@@ -492,9 +680,6 @@ object RuleEngine {
         return lines
     }
 
-    /** True when search results must contain the searched keyword in their title. */
-    fun checksKeyword(rawJson: String): Boolean = !text(rawJson, "checkKeyWord").isBlank()
-
     /** A safe `bookUrlPattern` regex, or null when the source declares none that can run. */
     fun bookUrlPattern(rawJson: String): String? =
         text(rawJson, "bookUrlPattern").takeIf { it.isNotBlank() && SafeRegex.isSafe(it) }
@@ -523,11 +708,21 @@ object RuleEngine {
         if (RequestPlanner.requestScript(text("searchUrl")) != null) {
             note("searchUrl", "implemented", "搜索地址脚本在受限沙箱中执行。")
         }
+        val supportedOptions = setOf("method", "body", "headers", "charset", "retry")
+        val ignoredOptions = sortedSetOf<String>()
+        for (template in listOf(text("searchUrl"), text("exploreUrl"))) {
+            ignoredOptions += RequestPlanner.optionKeys(template) - supportedOptions
+        }
+        if (ignoredOptions.isNotEmpty()) {
+            note("request options", "retained", "${ignoredOptions.joinToString()} 选项不会执行。")
+        }
         if (text("concurrentRate").isNotEmpty()) note("concurrentRate", "implemented", "按书源声明限速。")
         if (text("bookUrlPattern").isNotEmpty()) {
-            note("bookUrlPattern", if (bookUrlPattern(rawJson) != null) "implemented" else "retained", "只接受安全正则。")
+            note("bookUrlPattern", if (bookUrlPattern(rawJson) != null) "implemented" else "retained", "用于检测搜索跳转到详情页；只接受安全正则。")
         }
-        if (text("checkKeyWord").isNotEmpty()) note("checkKeyWord", "implemented", "搜索结果标题需包含关键词。")
+        if (field(ruleObject(rawJson, "ruleSearch"), "checkKeyWord").isNotEmpty()) {
+            note("checkKeyWord", "implemented", "健康检查使用配置的探测词，不按它过滤搜索结果。")
+        }
         val content = ruleObject(rawJson, "ruleContent")
         if (field(content, "replaceRegex").isNotEmpty()) {
             val supported = ContentReplacement.isSupported(field(content, "replaceRegex"))

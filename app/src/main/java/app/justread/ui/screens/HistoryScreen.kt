@@ -44,8 +44,10 @@ private val historyPeriods = mapOf("all" to "全部时间", "week" to "本周", 
 
 /** A moved chapter is still identifiable. Never use a replacement chapter at its old index. */
 internal fun Book.boundChapterIndex(savedSource: String?, chapterId: String): Int? {
-    if (sourceId != savedSource || chapterId.isBlank() || metadataOnly) return null
-    return chapters.indexOfFirst { it.id == chapterId }.takeIf { it >= 0 }
+    if (chapterId.isBlank() || metadataOnly) return null
+    return chapters.indexOfFirst {
+        it.id == chapterId && (savedSource == it.sourceOf(this) || savedSource == sourceId)
+    }.takeIf { it >= 0 }
 }
 
 internal fun bookFilterOptions(ids: List<String>, books: Map<String, Book>): Map<String, String> {

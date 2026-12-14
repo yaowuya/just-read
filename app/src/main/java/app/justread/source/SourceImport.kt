@@ -217,11 +217,6 @@ object SourceImport {
                     return
                 }
             }
-            val review = obj["ruleReview"]
-            if (review != null && !(review is JsonArray && review.isEmpty())) {
-                skip("不支持评论规则")
-                return
-            }
             val headerProblem = runCatching { RequestPlanner.staticHeaders(obj) }.exceptionOrNull()
             if (headerProblem != null) {
                 skip(headerProblem.message ?: "header 无法解析")

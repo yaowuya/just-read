@@ -542,8 +542,9 @@ private fun NotesSheet(
     val bookmarks = notes.filter { it.isBookmark }
     val marks = file.marks.filter { it.bookId == book.id }
     val currentBookmark = bookmarks.firstOrNull { note ->
-        val sameChapter = note.chapterId?.let { it == book.chapters.getOrNull(chapter)?.id } ?: (note.chapterIndex == chapter)
-        if (!sameChapter || (note.sourceId != null && note.sourceId != book.sourceId)) return@firstOrNull false
+        val chapterMeta = book.chapters.getOrNull(chapter)
+        val sameChapter = note.chapterId?.let { it == chapterMeta?.id } ?: (note.chapterIndex == chapter)
+        if (!sameChapter || (note.sourceId != null && note.sourceId != chapterMeta?.sourceOf(book))) return@firstOrNull false
         if (!paged) {
             note.paragraphIndex == anchor.paragraph && abs(note.characterOffset - anchor.offset) < 28
         } else {

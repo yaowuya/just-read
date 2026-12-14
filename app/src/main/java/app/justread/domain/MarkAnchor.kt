@@ -10,5 +10,5 @@ internal fun LibraryFile.markDisplay(book: Book, raw: String): String = when {
 }
 
 internal fun ReaderMark.matches(book: Book, chapter: ChapterMeta): Boolean =
-    bookId == book.id && !book.metadataOnly && sourceId == book.sourceId &&
+    bookId == book.id && !book.metadataOnly && sourceId == chapter.sourceOf(book) &&
         chapterId.isNotBlank() && chapterId == chapter.id && !chapter.volume

@@ -82,6 +82,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -103,6 +104,10 @@ import app.justread.domain.ReaderSettings
 import app.justread.reader.Anchor
 import app.justread.reader.ChapterJump
 import app.justread.reader.ChapterOffsets
+import app.justread.reader.ChapterTurnTarget
+import app.justread.reader.EdgeTurnConnection
+import app.justread.reader.boundaryTurnAllowed
+import app.justread.reader.chapterTurnTarget
 import app.justread.reader.localProgress
 import app.justread.reader.PageSelection
 import app.justread.reader.PageSlice
@@ -239,8 +244,9 @@ private fun ReaderContent(
     }
     val offsets = remember(paragraphs) { ChapterOffsets(paragraphs) }
     val hasText = remember(paragraphs) { paragraphs.any { it.isNotBlank() } }
-    val sourceName = remember(book.sourceId, book.sourceLabel, book.archiveKey, file.sources) {
-        val source = file.sources.find { it.url == book.sourceId }
+    val chapterSourceId = meta.sourceId ?: book.sourceId
+    val sourceName = remember(book.sourceId, meta.sourceId, book.sourceLabel, book.archiveKey, file.sources) {
+        val source = file.sources.find { it.url == chapterSourceId }
         when {
             book.archiveKey != null && book.archiveKey != "local" && book.sourceLabel.isNotBlank() -> book.sourceLabel
             !book.remote -> "本地书籍"
@@ -437,8 +443,10 @@ private fun ReaderContent(
         delay(autoSeconds * 1000L)
         when {
             pager.currentPage < pages.lastIndex -> scope.launch { pager.animateScrollToPage(pager.currentPage + 1) }
-            chapter < book.chapters.lastIndex -> openChapter(chapter + 1, Anchor())
-            else -> autoSeconds = 0
+            else -> when (val target = chapterTurnTarget(chapter, book.chapters.lastIndex, 1, allowFinish = false)) {
+                is ChapterTurnTarget.Open -> openChapter(target.chapter, Anchor())
+                else -> autoSeconds = 0
+            }
         }
     }
 
@@ -446,6 +454,26 @@ private fun ReaderContent(
         autoSeconds = 0
         model.setFinished(book.id, true)
         sheet = ReaderSheet.Finish
+    }
+
+    /** 手动点按、键盘和底栏共用同一个章节决策；自动翻页不允许在末章静默完结。 */
+    fun moveChapter(delta: Int, allowFinish: Boolean): Boolean {
+        if (loading || pending != null) return false
+        return when (val target = chapterTurnTarget(chapter, book.chapters.lastIndex, delta, allowFinish)) {
+            is ChapterTurnTarget.Open -> {
+                openChapter(target.chapter, Anchor(0, 0), toEnd = target.toEnd)
+                true
+            }
+            ChapterTurnTarget.Finish -> {
+                finish()
+                true
+            }
+            ChapterTurnTarget.First -> {
+                model.message = "已经是第一章"
+                true
+            }
+            ChapterTurnTarget.None -> false
+        }
     }
 
     fun turn(delta: Int) {
@@ -463,13 +491,27 @@ private fun ReaderContent(
                 return
             }
         }
-        if (delta > 0) {
-            if (chapter < book.chapters.lastIndex) openChapter(chapter + 1, Anchor(0, 0))
-            else finish()
-        } else {
-            if (chapter > 0) openChapter(chapter - 1, Anchor(0, 0), toEnd = true)
-            else model.message = "已经是第一章"
-        }
+        moveChapter(delta, allowFinish = true)
+    }
+
+    val canEdgeTurn by rememberUpdatedState(
+        boundaryTurnAllowed(
+            chrome = chrome,
+            sheetOpen = sheet != null,
+            selecting = selection != null,
+            loading = loading,
+            pending = pending != null,
+        )
+    )
+    val edgeTurnAction by rememberUpdatedState<(Int) -> Unit> { delta -> moveChapter(delta, allowFinish = true) }
+    val edgeTurn = remember(chapter, pages.size) {
+        EdgeTurnConnection(
+            threshold = with(density) { 64.dp.toPx() },
+            canTurn = { canEdgeTurn },
+            atStart = { pager.currentPage == 0 },
+            atEnd = { pager.currentPage == pages.lastIndex },
+            onEdge = { delta -> edgeTurnAction(delta) },
+        )
     }
 
     val chapterCount = maxOf(book.tocCount, book.chapters.size)
@@ -605,9 +647,15 @@ private fun ReaderContent(
                     onLongPressEnd = ::endSelection,
                     onLongPressCancel = ::cancelSelection,
                     description = chapterTitle,
+                    onContinue = if (chapter < book.chapters.lastIndex) {
+                        { moveChapter(1, allowFinish = true) }
+                    } else null,
                 )
                 pages.isEmpty() -> CircularProgressIndicator(Modifier.align(Alignment.Center).size(24.dp), color = tones.muted, strokeWidth = 1.7.dp)
-                else -> HorizontalPager(state = pager, modifier = Modifier.fillMaxSize()) { page ->
+                else -> HorizontalPager(
+                    state = pager,
+                    modifier = Modifier.fillMaxSize().nestedScroll(edgeTurn),
+                ) { page ->
                     val setter = typesetter
                     if (setter == null) return@HorizontalPager
                     ReaderPageCanvas(
@@ -740,12 +788,12 @@ private fun ReaderContent(
                 ReaderBottomBar(
                     tones = tones,
                     previousLabel = "上一章",
-                    nextLabel = "下一章",
-                    previousEnabled = chapter > 0,
-                    nextEnabled = chapter < book.chapters.lastIndex,
+                    nextLabel = if (chapter >= book.chapters.lastIndex) "完结" else "下一章",
+                    previousEnabled = chapter > 0 && !loading && pending == null,
+                    nextEnabled = !loading && pending == null,
                     location = "第 ${chapter + 1} / $chapterCount 章",
-                    onPrevious = { if (!loading && pending == null && chapter > 0) openChapter(chapter - 1, Anchor(), toEnd = true) },
-                    onNext = { if (!loading && pending == null && chapter < book.chapters.lastIndex) openChapter(chapter + 1, Anchor()) },
+                    onPrevious = { moveChapter(-1, allowFinish = true) },
+                    onNext = { moveChapter(1, allowFinish = true) },
                     onToc = { sheet = ReaderSheet.Toc },
                     onSource = { sheet = ReaderSheet.Source },
                     onNotes = { sheet = ReaderSheet.Notes },
@@ -855,6 +903,7 @@ private fun ScrollReader(
     onLongPressEnd: () -> Unit,
     onLongPressCancel: () -> Unit,
     description: String,
+    onContinue: (() -> Unit)? = null,
 ) {
     val setter = typesetter ?: return
     val density = LocalDensity.current
@@ -911,6 +960,16 @@ private fun ScrollReader(
                     .padding(top = with(density) { gap(index).toDp() })
                     .height(with(density) { (item.layout.height + setter.leading).toDp() }),
             )
+        }
+        if (onContinue != null) {
+            item("continue-next") {
+                TextButton(
+                    onClick = onContinue,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 24.dp),
+                ) {
+                    Text("继续阅读下一章", color = tones.muted, fontSize = 14.sp)
+                }
+            }
         }
     }
 }

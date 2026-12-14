@@ -167,6 +167,241 @@ class SourceRuleTest {
     }
 
     @Test
+    fun inlineTemplatesRunSandboxedExpressionsAndNestedRules() {
+        val html = """<div class="box">月下</div>"""
+        val root = node(html)
+        assertEquals("月下!", RuleInterpreter().extractWithScripts(root, "@CSS:.box@text{{'!'}}"))
+        assertEquals("月下", RuleInterpreter().extractWithScripts(root, "{{@CSS:.box@text}}"))
+        assertEquals(
+            "https://books.example.org/b/12",
+            RuleInterpreter().extractWithScripts(
+                RuleNode.Json(BoundedJson.parse("""{"id":12}""")),
+                "{{baseUrl}}/b/{{$.id}}",
+                rawSource = """{"id":12}""",
+                baseUrl = "https://books.example.org",
+            ),
+        )
+        assertEquals(
+            "月下",
+            RuleInterpreter().extractWithScripts(root, "{{java.lang.System.exit(0)}}||@CSS:.box@text"),
+        )
+    }
+
+    @Test
+    fun listScriptRulesBuildRows() {
+        val html = """<div class="box">月下</div>"""
+        val root = node(html)
+        val rows = RuleInterpreter().selectWithScripts(
+            root,
+            """@js:[{"name":"甲"},{"name":"乙"}]""",
+            rawSource = html,
+        )
+        assertEquals(listOf("甲", "乙"), rows.map { RuleInterpreter().extractFirst(it, "$.name") })
+        val htmlRows = RuleInterpreter().selectWithScripts(
+            root,
+            "<js>'<p>一</p><p>二</p>'</js>",
+            rawSource = html,
+        )
+        assertEquals(listOf("一", "二"), htmlRows.map { RuleInterpreter().extractFirst(it, "text") })
+    }
+
+    @Test
+    fun searchAndChaptersUseListAndFieldScripts() {
+        val hits = RuleEngine.search(
+            """{"ok":true}""",
+            "https://books.example.org",
+            "示例",
+            rules(
+                """{"bookList":"@js:[{\"title\":\"月下\",\"id\":12}]","name":"$.title","author":"@js:'原作者'","bookUrl":"https://books.example.org/book/{{$.id}}"}""",
+            ),
+        )
+        assertEquals("月下", hits.single().name)
+        assertEquals("原作者", hits.single().author)
+        assertEquals("https://books.example.org/book/12", hits.single().bookUrl)
+
+        val chapters = RuleEngine.chapters(
+            """{"ok":true}""",
+            "https://books.example.org/book/1",
+            "https://books.example.org",
+            rules(
+                """{"chapterList":"@js:[{\"title\":\"第一章\",\"url\":\"/c/1\"}]","chapterName":"$.title","chapterUrl":"$.url"}""",
+            ),
+        )
+        assertEquals("第一章", chapters.single().title)
+        assertEquals("https://books.example.org/c/1", chapters.single().url)
+    }
+
+    @Test
+    fun scriptedListsReadJsonFieldsFromHtmlBodies() {
+        val html = """<div class="page">页面本身不是 JSON</div>"""
+        val hits = RuleEngine.search(
+            html,
+            "https://books.example.org",
+            "示例",
+            rules(
+                """{"bookList":"@js:[{\"title\":\"月下\",\"id\":12}]","name":"$.title","bookUrl":"https://books.example.org/book/{{$.id}}"}""",
+            ),
+        )
+        assertEquals("月下", hits.single().name)
+        assertEquals("https://books.example.org/book/12", hits.single().bookUrl)
+
+        val chapters = RuleEngine.chapters(
+            html,
+            "https://books.example.org/book/1",
+            "https://books.example.org",
+            rules(
+                """{"chapterList":"@js:[{\"title\":\"第一章\",\"url\":\"/c/1\"}]","chapterName":"$.title","chapterUrl":"$.url"}""",
+            ),
+        )
+        assertEquals("第一章", chapters.single().title)
+        assertEquals("https://books.example.org/c/1", chapters.single().url)
+    }
+
+    @Test
+    fun putDecoratedListScriptsStillUseTheScriptRoot() {
+        val hits = RuleEngine.search(
+            """<div class="page">页面不是 JSON</div>""",
+            "https://books.example.org",
+            "示例",
+            rules(
+                """{"bookList":"@put:{seen}@js:[{\"title\":\"月下\",\"id\":12}]","name":"$.title","bookUrl":"https://books.example.org/book/{{$.id}}"}""",
+            ),
+        )
+        assertEquals("月下", hits.single().name)
+        assertEquals("https://books.example.org/book/12", hits.single().bookUrl)
+    }
+
+    @Test
+    fun literalTemplatePrefixesAndBookUrlScriptsSurvive() {
+        val json = RuleNode.Json(BoundedJson.parse("""{"id":12}"""))
+        val interpreter = RuleInterpreter()
+        assertEquals(
+            "/book/12.html",
+            interpreter.extractWithScripts(json, "/book/{{$.id}}.html", rawSource = """{"id":12}"""),
+        )
+        assertEquals(
+            "//cdn.example.com/a/12",
+            interpreter.extractWithScripts(json, "//cdn.example.com/a/{{$.id}}", rawSource = """{"id":12}"""),
+        )
+
+        val html = """
+            <div class="b"><a href="/b/12">月下</a></div>
+            <div class="b"><a href="/b/34">风起</a></div>
+        """.trimIndent()
+        val block = RuleEngine.search(
+            html,
+            "https://books.example.org",
+            "示例",
+            rules(
+                """{"bookList":"@CSS:.b","name":"@CSS:a@text","bookUrl":"<js>'https://books.example.org/b/'+result.match(/\\d+/)[0]</js>"}""",
+            ),
+        )
+        assertEquals(
+            listOf("https://books.example.org/b/12", "https://books.example.org/b/34"),
+            block.map { it.bookUrl },
+        )
+        val base = RuleEngine.search(
+            """<div class="b"><a href="/b/12">月下</a></div>""",
+            "https://books.example.org",
+            "示例",
+            rules(
+                """{"bookList":"@CSS:.b","name":"@CSS:a@text","bookUrl":"@js:baseUrl + '/b/12'"}""",
+            ),
+        )
+        assertEquals("https://books.example.org/b/12", base.single().bookUrl)
+
+        val chained = RuleEngine.search(
+            """{"list":[{"id":12}]}""",
+            "https://books.example.org",
+            "示例",
+            rules(
+                """{"bookList":"$.list","name":"@js:'月下'","bookUrl":"/b/{{$.id}}?x=1<js>'https://example.org/b/'+result</js>"}""",
+            ),
+        )
+        assertTrue(chained.isEmpty())
+    }
+
+    @Test
+    fun fieldTemplateErrorsYieldAnEmptyFieldInsteadOfFailingTheSource() {
+        val hits = RuleEngine.search(
+            """<div class="b"><a href="/b/12">月下</a></div>""",
+            "https://books.example.org",
+            "示例",
+            rules(
+                """{"bookList":"@CSS:.b","name":"@CSS:a@text","author":"{{result.match(/作者[:：](\\w+)/)[1]}}","bookUrl":"@CSS:a@href"}""",
+            ),
+        )
+        assertEquals(1, hits.size)
+        assertEquals("佚名", hits.single().author)
+    }
+
+    @Test
+    fun zeroHitSearchWithIncompatibleInfoRulesIsEmpty() {
+        val hits = RuleEngine.search(
+            "<html><body>没有结果</body></html>",
+            "https://books.example.org",
+            "示例",
+            rules("""{"bookList":"@CSS:.missing","name":"@CSS:a@text"}"""),
+            SearchOptions(infoRules = rules("""{"name":"$.title"}""")),
+        )
+        assertTrue(hits.isEmpty())
+    }
+
+    @Test
+    fun ruleSessionCarriesVariablesAcrossRowsAndStages() {
+        val session = RuleSession(mapOf("k" to "v", "x".repeat(65) to "bad", "big" to "z".repeat(5000)))
+        val interpreter = RuleInterpreter(session)
+        assertEquals("v", interpreter.extract(node("""<div>x</div>"""), "@get:{k}"))
+        assertEquals(mapOf("k" to "v"), session.snapshot())
+
+        val sharedInterpreter = RuleInterpreter()
+        assertEquals(
+            "一",
+            sharedInterpreter.extractWithScripts(
+                node("""<div class="c"><a class="n" href="/c/1">一</a></div>"""),
+                "@CSS:a.n@text@put:{seen}",
+            ),
+        )
+        assertEquals(
+            "一",
+            sharedInterpreter.extractWithScripts(
+                node("""<div class="c"><span>二</span></div>"""),
+                "@get:{seen}",
+            ),
+        )
+        assertEquals(
+            "一",
+            sharedInterpreter.extractWithScripts(
+                node("""<div class="c"><span>二</span></div>"""),
+                "@js:seen",
+            ),
+        )
+
+        val toc = """<div class="c"><a href="/c/1">第一章</a></div>"""
+        val detail = """<h1>月下</h1>"""
+        val shared = RuleSession()
+        assertEquals(
+            "月下",
+            RuleEngine.infoFields(
+                detail,
+                "https://books.example.org/b/1",
+                rules("""{"name":"@CSS:h1@text@put:{detailName}"}"""),
+                shared,
+            ).name,
+        )
+        assertEquals(
+            "月下",
+            RuleEngine.chapters(
+                toc,
+                "https://books.example.org/b/1",
+                "https://books.example.org",
+                rules("""{"chapterList":"@CSS:.c","chapterName":"@get:{detailName}"}"""),
+                shared,
+            ).single().title,
+        )
+    }
+
+    @Test
     fun paragraphsKeepLineBoundariesAndNormaliseEdges() {
         val html = """
             <div class="content">
@@ -376,21 +611,65 @@ class SourceRuleTest {
     }
 
     @Test
-    fun searchFiltersByKeywordAndBookUrlPattern() {
+    fun bookUrlPatternOnlyMarksDetailPagesAndNeverFiltersListHits() {
         val html = """<div class="book"><a href="/b/1">月下集</a></div><div class="book"><a href="/x/2">风起</a></div>"""
         val rules = rules("""{"bookList":"@CSS:.book","name":"@CSS:a@text","bookUrl":"@CSS:a@href"}""")
-        val all = RuleEngine.search(html, "https://books.example.org", "示例", rules)
-        assertEquals(2, all.size)
-        val filtered = RuleEngine.search(html, "https://books.example.org", "示例", rules, SearchOptions(keyword = "月下"))
-        assertEquals(listOf("月下集"), filtered.map { it.name })
-        val patterned = RuleEngine.search(
+        val all = RuleEngine.search(
             html,
             "https://books.example.org",
             "示例",
             rules,
-            SearchOptions(urlPattern = "^https://books\\.example\\.org/b/"),
+            SearchOptions(urlPattern = "^https://books\\.example\\.org/b/.*"),
         )
-        assertEquals(listOf("月下集"), patterned.map { it.name })
+        assertEquals(listOf("月下集", "风起"), all.map { it.name })
+
+        val reversed = RuleEngine.search(
+            html,
+            "https://books.example.org",
+            "示例",
+            rules("""{"bookList":"-@CSS:.book","name":"@CSS:a@text","bookUrl":"@CSS:a@href"}"""),
+        )
+        assertEquals(listOf("风起", "月下集"), reversed.map { it.name })
+
+        val stripped = RuleEngine.search(
+            html,
+            "https://books.example.org",
+            "示例",
+            rules("""{"bookList":"+@CSS:.book","name":"@CSS:a@text","bookUrl":"@CSS:a@href"}"""),
+        )
+        assertEquals(listOf("月下集", "风起"), stripped.map { it.name })
+    }
+
+    @Test
+    fun detailPageFallbackUsesBookInfoRules() {
+        val detailHtml = """<div id="name">月下集</div><div id="author">某人</div><p class="intro">简介</p>"""
+        val infoRules = rules("""{"name":"@CSS:#name@text","author":"@CSS:#author@text","intro":"@CSS:.intro@text"}""")
+        assertEquals("月下集", RuleEngine.infoFields(detailHtml, "https://books.example.org/b/1", infoRules).name)
+        val patterns = SearchOptions(
+            pageUrl = "https://books.example.org/b/1",
+            urlPattern = "^https://books\\.example\\.org/b/.*",
+            infoRules = infoRules,
+        )
+        val detail = RuleEngine.search(detailHtml, "https://books.example.org", "示例",
+            rules("""{"bookList":"@CSS:.missing"}"""), patterns)
+        assertEquals(1, detail.size)
+        assertEquals("月下集", detail.single().name)
+        assertEquals("某人", detail.single().author)
+        assertEquals("https://books.example.org/b/1", detail.single().bookUrl)
+
+        val fallback = RuleEngine.search(detailHtml, "https://books.example.org", "示例",
+            rules("""{"bookList":"@CSS:.missing"}"""),
+            SearchOptions(pageUrl = "https://books.example.org/b/1", infoRules = infoRules))
+        assertEquals(listOf("月下集"), fallback.map { it.name })
+    }
+
+    @Test
+    fun checkKeywordIsAProbeWordNotASearchFilter() {
+        assertEquals("月下", RuleEngine.checkKeyword("""{"ruleSearch":{"checkKeyWord":"月下"}}"""))
+        assertNull(RuleEngine.checkKeyword("""{"ruleSearch":{"checkKeyWord":"https://example.org"}}"""))
+        assertNull(RuleEngine.checkKeyword("""{"ruleSearch":{"checkKeyWord":"作者::月下"}}"""))
+        assertNull(RuleEngine.checkKeyword("""{"ruleSearch":{"checkKeyWord":"++月下"}}"""))
+        assertNull(RuleEngine.checkKeyword("""{"ruleSearch":{"checkKeyWord":"--月下"}}"""))
     }
 
     @Test
@@ -400,12 +679,13 @@ class SourceRuleTest {
         assertEquals(0L, RuleEngine.paceMillis("""{"concurrentRate":"0"}"""))
         assertEquals(0L, RuleEngine.paceMillis("""{}"""))
         val notes = RuleEngine.capabilities(
-            """{"loginUrl":"https://books.example.org/login","jsLib":"function f(){return java.net.URL}","bookUrlPattern":"(a+)+","concurrentRate":"3/1000"}""",
+            """{"loginUrl":"https://books.example.org/login","jsLib":"function f(){return java.net.URL}","searchUrl":"/s?q={{key}},{\"js\":\"x\",\"retry\":1}","bookUrlPattern":"(a+)+","concurrentRate":"3/1000"}""",
         )
         assertTrue(notes.any { it.field.startsWith("loginUrl") && it.status == "retained" })
         assertTrue(notes.any { it.field == "jsLib" && it.status == "retained" })
         assertTrue(notes.any { it.field == "bookUrlPattern" && it.status == "retained" })
         assertTrue(notes.any { it.field == "concurrentRate" && it.status == "implemented" })
+        assertTrue(notes.any { it.field == "request options" && "js" in it.note && "retry" !in it.note })
     }
 
     private fun assertFalse(value: Boolean) = assertTrue(!value)

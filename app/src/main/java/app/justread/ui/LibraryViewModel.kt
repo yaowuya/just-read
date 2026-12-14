@@ -19,6 +19,7 @@ import app.justread.domain.ReaderSettings
 import app.justread.importing.EpubImporter
 import app.justread.importing.ImportedBook
 import app.justread.importing.TxtImporter
+import app.justread.reader.PrefetchFailures
 import app.justread.source.SearchHit
 import app.justread.source.SourceImport
 import kotlinx.coroutines.CancellationException
@@ -63,6 +64,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     private var loadJob: Job? = null
     private var activeWorks = 0
     private val prefetchJobs = mutableMapOf<String, Job>()
+    private val prefetchFailures = PrefetchFailures()
     private val positions = Channel<PositionUpdate>(Channel.UNLIMITED)
     var searchPending by mutableStateOf(false)
         private set
@@ -329,13 +331,15 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         plan: app.justread.data.SourceChange, picked: app.justread.data.Candidate, mode: String,
         options: app.justread.domain.ChangeSourceSettings, confirm: app.justread.data.ConfirmChapter,
         compare: app.justread.data.ConfirmChapterComparison? = null,
-    ): Book? {
+    ): app.justread.data.ChangeResult? {
         prefetchJobs.remove(plan.book.id)?.cancel()
+        prefetchFailures.reset(plan.book.id)
         return repository.applyChange(plan.book, picked, mode, options, confirm, compare)
     }
 
     fun switchSource(bookId: String, hit: SearchHit, mode: String, confirm: app.justread.data.ConfirmChapter, onDone: (Book) -> Unit) = work {
         prefetchJobs.remove(bookId)?.cancel()
+        prefetchFailures.reset(bookId)
         val book = repository.switchSource(bookId, hit, mode, confirm) ?: return@work
         onDone(book)
         message = when (mode) {
@@ -469,9 +473,22 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun paragraphs(bookId: String, chapterId: String) = repository.paragraphs(bookId, chapterId)
 
-    suspend fun ensureChapter(bookId: String, index: Int) = repository.ensureChapter(bookId, index, true)
+    suspend fun ensureChapter(bookId: String, index: Int): List<String> {
+        val chapterId = chapterId(bookId, index)
+        val body = repository.ensureChapter(bookId, index, true)
+        chapterId?.let { prefetchFailures.success(bookId, it) }
+        return body
+    }
 
-    suspend fun refreshChapter(bookId: String, index: Int) = repository.refreshChapter(bookId, index)
+    suspend fun refreshChapter(bookId: String, index: Int): List<String> {
+        val chapterId = chapterId(bookId, index)
+        val body = repository.refreshChapter(bookId, index)
+        chapterId?.let { prefetchFailures.success(bookId, it) }
+        return body
+    }
+
+    private fun chapterId(bookId: String, index: Int): String? =
+        library.value.file.books.firstOrNull { it.id == bookId }?.chapters?.getOrNull(index)?.id
 
     fun prefetch(bookId: String, index: Int) {
         prefetchJobs.remove(bookId)?.cancel()
@@ -487,11 +504,14 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
             for (target in neighbors) {
                 val chapter = book.chapters[target]
                 if (chapter.cached || chapter.volume || chapter.locked) continue
+                if (!prefetchFailures.shouldTry(bookId, chapter.id)) continue
                 try {
                     repository.ensureChapter(bookId, target, false)
+                    prefetchFailures.success(bookId, chapter.id)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
+                    prefetchFailures.failure(bookId, chapter.id)
                     // The reader can still fetch this chapter on demand.
                 }
             }
@@ -521,6 +541,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     /** 在原有本机归档目录之间切换，保留阅读器中的章节确认流程。 */
     fun switchArchive(bookId: String, variantId: String, confirm: app.justread.data.ConfirmChapter, onDone: (Book) -> Unit) = work {
         prefetchJobs.remove(bookId)?.cancel()
+        prefetchFailures.reset(bookId)
         val book = repository.switchArchive(bookId, variantId, confirm) ?: return@work
         onDone(book)
         message = "已切换归档来源。"

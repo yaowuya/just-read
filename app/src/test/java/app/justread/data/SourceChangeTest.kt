@@ -247,8 +247,10 @@ class SourceChangeTest {
         assertEquals(old.description, saved.description)
         assertTrue(saved.pinned)
         assertEquals(2, mapped.notes.first().chapterIndex)
+        assertEquals("dest-2", mapped.notes.first().chapterId)
         assertEquals(0, mapped.notes.first().paragraphIndex)
-        assertEquals(note.sourceId, mapped.notes.first().sourceId)
+        assertEquals(two.url, mapped.notes.first().sourceId)
+        assertEquals(ReaderMark.fingerprint("春天来了"), mapped.notes.first().paragraphFingerprint)
         assertEquals(other, mapped.notes.last())
         val reset = file.rebindBook(old, to, 0, listOf("第一页"), 0 to 0, ChangeSourceSettings(
             migrateAuthor = false, migrateCover = false, migrateRemark = false, migrateCategory = false,
@@ -257,6 +259,112 @@ class SourceChangeTest {
         assertEquals(to.description, reset.books.single().description)
         assertEquals(0, reset.books.single().chapterIndex)
         assertFalse(reset.books.single().chapters.any { it.cached })
+    }
+
+    @Test fun sourceChangeRebindsCurrentChapterMarksAndKeepsUnmatchedOnes() {
+        val to = candidate(two)
+        val matched = ReaderMark(
+            "m1", old.id, old.sourceId, "bb", 0, ReaderMark.fingerprint("春天来了"), "amber",
+            createdAt = 1, selectedText = "春天",
+        )
+        val unmatched = ReaderMark(
+            "m2", old.id, old.sourceId, "bb", 0, ReaderMark.fingerprint("旧文"), "mint",
+            createdAt = 2, selectedText = "不存在",
+        )
+        val file = LibraryFile(books = listOf(old), marks = listOf(matched, unmatched))
+        var unmigrated = 0
+        val mapped = file.rebindBook(
+            old, to, 2, listOf("春天来了", "后记"), 0 to 0, ChangeSourceSettings(),
+            onUnmigrated = { unmigrated = it },
+        )
+        val rebound = mapped.marks.first { it.id == "m1" }
+        assertEquals("dest-2", rebound.chapterId)
+        assertEquals(two.url, rebound.sourceId)
+        assertEquals(0, rebound.paragraphIndex)
+        assertEquals(ReaderMark.fingerprint("春天来了"), rebound.fingerprint)
+        assertEquals(unmatched, mapped.marks.first { it.id == "m2" })
+        assertEquals(1, unmigrated)
+    }
+
+    @Test fun chapterRebindMovesNotesAndMarksToTheNewChapter() {
+        val oldChapter = ChapterMeta("old", "第一章", "/c/1", cached = true)
+        val newChapter = ChapterMeta("new", "第一章", "/c/9", cached = true, sourceId = two.url)
+        val book = old.copy(chapters = listOf(oldChapter), chapterIndex = 0, paragraphIndex = 0)
+        val note = Note(
+            "n", book.id, 0, 0, "春天", createdAt = 1, chapterId = "old", sourceId = from.url,
+            paragraphFingerprint = ReaderMark.fingerprint("春天来了"),
+        )
+        val mark = ReaderMark(
+            "m", book.id, from.url, "old", 0, ReaderMark.fingerprint("春天来了"), "amber",
+            createdAt = 2, selectedText = "春天",
+        )
+        val file = LibraryFile(books = listOf(book), notes = listOf(note), marks = listOf(mark))
+        val rebound = file.rebindChapterAnnotations(
+            book.id, oldChapter, 0, newChapter, 0, two.url, listOf("春天来了", "后记"),
+        )
+        assertEquals(0, rebound.unmigratedMarks)
+        assertEquals(0, rebound.unmigratedNotes)
+        assertEquals("new", rebound.file.notes.single().chapterId)
+        assertEquals(two.url, rebound.file.notes.single().sourceId)
+        assertEquals(0, rebound.file.notes.single().paragraphIndex)
+        assertEquals("new", rebound.file.marks.single().chapterId)
+        assertEquals(two.url, rebound.file.marks.single().sourceId)
+        assertEquals(ReaderMark.fingerprint("春天来了"), rebound.file.marks.single().fingerprint)
+    }
+
+    @Test fun chapterRebindKeepsUnverifiedNotesAndClampsVerifiedOffsets() {
+        val oldChapter = ChapterMeta("old", "第一章", "/c/1", cached = true)
+        val newChapter = ChapterMeta("new", "第一章", "/c/9", cached = true, sourceId = two.url)
+        val book = old.copy(chapters = listOf(oldChapter), chapterIndex = 0, paragraphIndex = 0)
+        val verified = Note(
+            "n1", book.id, 0, 0, "春天", createdAt = 1, chapterId = "old", sourceId = from.url,
+            paragraphFingerprint = ReaderMark.fingerprint("春天来了"), characterOffset = 180,
+        )
+        val ambiguous = Note(
+            "n2", book.id, 0, 0, "消失了", createdAt = 2, chapterId = "old", sourceId = from.url,
+            characterOffset = 180,
+        )
+        val file = LibraryFile(books = listOf(book), notes = listOf(verified, ambiguous))
+        val rebound = file.rebindChapterAnnotations(
+            book.id, oldChapter, 0, newChapter, 0, two.url, listOf("春天来了", "后记"),
+        )
+        assertEquals(1, rebound.unmigratedNotes)
+        val migrated = rebound.file.notes.first { it.id == "n1" }
+        assertEquals("new", migrated.chapterId)
+        assertEquals(4, migrated.characterOffset)
+        assertEquals(ambiguous, rebound.file.notes.first { it.id == "n2" })
+    }
+
+    @Test fun resettingProgressDoesNotRebindReadingChapterMarksIntoFirstChapter() {
+        val to = candidate(two)
+        val reading = ChapterMeta("bb", "第十回 春天", cached = true)
+        val book = old.copy(chapterIndex = 1, chapters = listOf(ChapterMeta("aa", "序"), reading))
+        val mark = ReaderMark(
+            "m", book.id, from.url, "bb", 0, ReaderMark.fingerprint("春天来了"), "amber",
+            createdAt = 1, selectedText = "春天",
+        )
+        val file = LibraryFile(books = listOf(book), marks = listOf(mark))
+        var unmigrated = 0
+        val mapped = file.rebindBook(
+            book, to, 0, listOf("春天来了", "后记"), 0 to 0,
+            ChangeSourceSettings(migrateReadingProgress = false),
+            onUnmigrated = { unmigrated = it },
+        )
+        assertEquals(mark, mapped.marks.single())
+        assertEquals(1, unmigrated)
+    }
+
+    @Test fun reportingSummaryCarriesUnmigratedMarks() = runBlocking {
+        val previews = planSourceChanges(
+            listOf(old), listOf(two), ChangeSourceSettings(),
+            search = { s, _ -> listOf(hit(s)) }, load = { s, _ -> candidate(s) },
+        )
+        val summary = applySourceChangesReporting(previews) { _, _ ->
+            ChangeResult(old, unmigratedMarks = 2, unmigratedNotes = 1)
+        }
+        assertEquals(1, summary.changed)
+        assertEquals(2, summary.unmigratedMarks)
+        assertEquals(1, summary.unmigratedNotes)
     }
 
     @Test fun applyCountsRejectionsAndFailuresSeparatelyAndKeepsCompletedBooks() = runBlocking {

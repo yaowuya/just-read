@@ -55,7 +55,7 @@ internal fun LibraryFile.saveMark(
         check(marks.count { it.bookId == book.id } < ReaderMark.MAX_PER_BOOK) { "每本书最多 100 条标注。" }
         val (id, time) = newIdentity()
         check(marks.none { it.id == id }) { "标注标识重复，请重试。" }
-        ReaderMark(id, book.id, book.sourceId, chapter.id, target.paragraphIndex, ReaderMark.fingerprint(raw),
+        ReaderMark(id, book.id, chapter.sourceOf(book), chapter.id, target.paragraphIndex, ReaderMark.fingerprint(raw),
             color, note, time, quote)
     }
     return copy(marks = listOf(mark) + marks.filterNot { it == previous })

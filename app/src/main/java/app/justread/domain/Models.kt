@@ -12,7 +12,13 @@ data class ChapterMeta(
     val vip: Boolean = false,
     val paid: Boolean = false,
     val volume: Boolean = false,
+    /** Set when this chapter alone came from another source than its book. */
+    val sourceId: String? = null,
+    /** @put values from the detail/toc/content pages of a chapter-only source. */
+    val sourceVariables: Map<String, String> = emptyMap(),
 ) {
+    fun sourceOf(book: Book): String? = sourceId ?: book.sourceId
+
     val catalogLabel: String
         get() {
             val marks = buildList {
@@ -60,6 +66,8 @@ data class Book(
     val coverRevision: Long = 0L,
     // UTF-16 lengths including paragraph separators; absent on partial/network catalogs.
     val localChapterLengths: List<Int> = emptyList(),
+    // Variables a source kept with @put, scoped to this book and source.
+    val sourceVariables: Map<String, String> = emptyMap(),
 ) {
     val remote: Boolean get() = sourceId != null || (archiveKey == null && !url.isNullOrBlank())
     val progressLabel: String

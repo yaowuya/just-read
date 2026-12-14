@@ -309,11 +309,20 @@ internal fun ChangeSourceSheet(
         scope.launch {
             try {
                 var completed: Book? = null
-                val summary = applySourceChanges(rows) { item, picked ->
+                val summary = applySourceChangesReporting(rows) { item, picked ->
                     status = "正在验证《${item.book.title}》的目标正文…"
-                    model.applyChange(item, picked, targetMode, settings, confirm, compare = compare)?.also { completed = it }
+                    model.applyChange(item, picked, targetMode, settings, confirm, compare = compare)
+                        ?.also { completed = it.book }
                 }
                 if (single && completed != null) {
+                    val notes = if (summary.unmigratedNotes > 0) " · ${summary.unmigratedNotes} 条笔记未迁移" else ""
+                    val marks = if (summary.unmigratedMarks > 0) " · ${summary.unmigratedMarks} 条标注未迁移" else ""
+                    val done = when (targetMode) {
+                        "chapter" -> "已更新本章正文"
+                        "copy" -> "已另存版本"
+                        else -> "已更换书源"
+                    }
+                    model.message = done + notes + marks
                     task.clear()
                     onSwitched(checkNotNull(completed), targetMode)
                 } else if (single) status = summary.reasons.firstOrNull() ?: "已保留原版。"
@@ -1336,7 +1345,11 @@ private fun BatchSourceSheet(
         when {
             outcome != null -> {
                 LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item { Notice("已换源 ${outcome.changed} 本 · 失败 ${outcome.failed} 本 · 跳过 ${outcome.skipped} 本") }
+                    item {
+                        val notes = if (outcome.unmigratedNotes > 0) " · ${outcome.unmigratedNotes} 条笔记未迁移" else ""
+                        val marks = if (outcome.unmigratedMarks > 0) " · ${outcome.unmigratedMarks} 条标注未迁移" else ""
+                        Notice("已换源 ${outcome.changed} 本 · 失败 ${outcome.failed} 本 · 跳过 ${outcome.skipped} 本$notes$marks")
+                    }
                     items(outcome.reasons) {
                         Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }

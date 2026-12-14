@@ -71,8 +71,9 @@ object SourceHealth {
             if (scripted && !ScriptSandbox.isSandboxed(target)) {
                 return HealthVerdict("failed", "搜索", "搜索地址需要脚本。", "js失效", retries)
             }
+            val probe = RuleEngine.checkKeyword(source.rawJson) ?: keyword
             val searchRequest = try {
-                request(target, mapOf("key" to keyword, "page" to "1"))
+                request(target, mapOf("key" to probe, "page" to "1"))
             } catch (error: Exception) {
                 return HealthVerdict(
                     "failed",
@@ -88,7 +89,11 @@ object SourceHealth {
                 source.url,
                 source.name,
                 RuleEngine.ruleObject(source.rawJson, "ruleSearch"),
-                SearchOptions(pageUrl = searchResponse.finalUrl),
+                SearchOptions(
+                    pageUrl = searchResponse.finalUrl,
+                    urlPattern = RuleEngine.bookUrlPattern(source.rawJson),
+                    infoRules = RuleEngine.ruleObject(source.rawJson, "ruleBookInfo"),
+                ),
             )
             if (hits.isEmpty()) return HealthVerdict("failed", "搜索", "搜索没有结果。", "搜索失效", retries)
             if (source.exploreUrl.isNotBlank()) {
@@ -98,22 +103,28 @@ object SourceHealth {
             val hit = hits.first()
             val info = fetch(request(hit.bookUrl, emptyMap()))
             val infoRules = RuleEngine.ruleObject(source.rawJson, "ruleBookInfo")
-            val tocPage = RuleEngine.tocUrl(info.text, info.finalUrl, infoRules)
-            val tocResponse = if (tocPage == info.finalUrl) info else fetch(request(tocPage, emptyMap()))
+            // Reading shares one session from detail through content; the health check must do
+            // the same or a source that reads correctly is reported as broken.
+            val session = RuleSession()
+            RuleEngine.infoFields(info.text, info.finalUrl, infoRules, session)
+            val tocPage = RuleEngine.tocUrl(info.text, info.finalUrl, infoRules, session)
+            val tocResponse = if (tocPage == info.finalUrl) info else fetch(request(tocPage, session.snapshot()))
             val chapters = RuleEngine.chapters(
                 tocResponse.text,
                 tocResponse.finalUrl,
                 source.url,
                 RuleEngine.ruleObject(source.rawJson, "ruleToc"),
+                session,
             )
             val chapter = chapters.firstOrNull { !it.volume && !it.vip && it.url != null }
                 ?: return HealthVerdict("failed", "详情与目录", "没有可读章节。", "搜索目录失效", retries)
-            val content = fetch(request(chapter.url!!, emptyMap()))
+            val content = fetch(request(chapter.url!!, session.snapshot()))
             val paragraphs = RuleEngine.paragraphs(
                 content.text,
                 content.finalUrl,
                 contentRules,
                 chapter.title,
+                session = session,
             )
             if (paragraphs.isEmpty()) return HealthVerdict("failed", "正文", "没有读到正文。", "搜索正文失效", retries)
             return HealthVerdict("passed", "正文", "搜索、目录和正文都有响应。", null, retries)

@@ -1,6 +1,8 @@
 package app.justread.data
 
+import app.justread.domain.Book
 import app.justread.domain.BookSource
+import app.justread.domain.ChapterMeta
 import app.justread.domain.LibraryFile
 import app.justread.domain.Note
 import kotlinx.serialization.json.Json
@@ -57,6 +59,28 @@ class LibraryStoreTest {
         assertEquals(old, restored)
         assertEquals("小茶", restored.profileName)
         assertEquals("white", restored.appearance)
+    }
+
+    @Test fun bookSourceVariablesSurviveReopen() {
+        val store = LibraryStore(directory.root)
+        val book = Book(id = "book", title = "我的书", author = "作者", sourceVariables = mapOf("token" to "abc"))
+        store.write(legacy.copy(books = listOf(book)))
+        val restored = LibraryStore(directory.root).read()
+        assertEquals(mapOf("token" to "abc"), restored!!.books.single().sourceVariables)
+    }
+
+    @Test fun chapterSourceVariablesSurviveReopen() {
+        val store = LibraryStore(directory.root)
+        val chapter = ChapterMeta(
+            id = "chapter",
+            title = "第一章",
+            sourceId = "https://other.example",
+            sourceVariables = mapOf("token" to "abc"),
+        )
+        val book = Book(id = "book", title = "我的书", author = "作者", chapters = listOf(chapter))
+        store.write(legacy.copy(books = listOf(book)))
+        val restored = LibraryStore(directory.root).read()
+        assertEquals(mapOf("token" to "abc"), restored!!.books.single().chapters.single().sourceVariables)
     }
 
     @Test fun nicknameLimitsCountSupplementaryCharactersAndRejectBlanks() {

@@ -115,7 +115,7 @@ private fun BackupPayload.validateNotes(byId: Map<String, Book>, catalogs: Map<S
         val book = byId[note.bookId] ?: error("备份笔记引用了不存在的书籍。")
         val chapter = book.boundChapter(note.chapterIndex, note.chapterId, catalogs.getValue(book.id))
             ?: error("备份笔记章节无效。")
-        check(note.sourceId == book.sourceId) { "备份笔记章节不匹配。" }
+        check(note.sourceId == chapter.sourceOf(book)) { "备份笔记章节不匹配。" }
         val raw = anchor(book, chapter, note.paragraphIndex, note.characterOffset)
         if (raw != null && note.paragraphFingerprint != null) {
             check(note.paragraphFingerprint == fingerprints.getOrPut(raw) { ReaderMark.fingerprint(raw) }) {
@@ -146,7 +146,7 @@ private fun BackupPayload.validateMarks(byId: Map<String, Book>, catalogs: Map<S
         val book = byId[mark.bookId] ?: error("备份标注引用了不存在的书籍。")
         val chapter = catalogs[book.id]?.get(mark.chapterId) ?: error("备份标注章节无效。")
         val count = (marksPerBook[book.id] ?: 0) + 1
-        check(count <= ReaderMark.MAX_PER_BOOK && mark.sourceId == book.sourceId && mark.fingerprint.isNotBlank() &&
+        check(count <= ReaderMark.MAX_PER_BOOK && mark.sourceId == chapter.sourceOf(book) && mark.fingerprint.isNotBlank() &&
             mark.color in markColors && ReaderMark.validNote(mark.note)) { "备份标注无效。" }
         marksPerBook[book.id] = count
         val raw = anchor(book, chapter, mark.paragraphIndex, 0)

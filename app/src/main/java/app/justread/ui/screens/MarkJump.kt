@@ -41,7 +41,7 @@ internal suspend fun LibraryViewModel.openMark(mark: ReaderMark, onJump: (MarkJu
 
 internal fun ReaderMark.unavailableLabel(book: Book?): String = when {
     book == null -> "书籍已移除"
-    sourceId != book.sourceId -> "书源已变化"
     book.chapters.none { it.id == chapterId } -> "章节或版本已变化"
+    sourceId != book.chapters.first { it.id == chapterId }.sourceOf(book) -> "书源已变化"
     else -> "正文缺失、已变化或选区无法核对"
 }

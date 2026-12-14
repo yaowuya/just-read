@@ -46,9 +46,10 @@ internal fun ReadingAssistant(
     val initialChapter = book.chapters.getOrNull(chapterIndex)
     val current = library.file.books.find { it.id == book.id }
     val chapter = current?.chapters?.getOrNull(chapterIndex)
-    val sameChapter = chapter != null && chapter.id == initialChapter?.id && current?.sourceId == book.sourceId
+    val sameChapter = chapter != null && chapter.id == initialChapter?.id &&
+        chapter.sourceOf(current) == initialChapter?.sourceOf(book)
     val raw by produceState("", book.id, chapter, paragraphIndex, sameChapter) {
-        value = if (sameChapter && chapter?.cached == true) {
+        value = if (sameChapter && chapter.cached) {
             model.paragraphs(book.id, chapter.id).getOrNull(paragraphIndex).orEmpty()
         } else ""
     }
@@ -60,7 +61,7 @@ internal fun ReadingAssistant(
     }.sortedByDescending { it.createdAt }
     val visits = library.file.activities.filter { it.bookId == book.id && it.sourceId == book.sourceId && it.chapterIndex <= chapterIndex }
         .map { it.chapterId }.distinct().size
-    val reference = if (raw.isNotBlank() && sameChapter) "${chapter?.title} · 第 ${paragraphIndex + 1} 段" else "本机暂无可核对的原文"
+    val reference = if (raw.isNotBlank() && sameChapter) "${chapter.title} · 第 ${paragraphIndex + 1} 段" else "本机暂无可核对的原文"
     val quote = shorten(raw, 90)
     val paragraphs = when (mode) {
         RecapMode.Passage -> if (quote.isEmpty()) listOf(reference) else listOf("「$quote」", reference)
