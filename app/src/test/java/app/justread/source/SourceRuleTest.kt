@@ -322,6 +322,25 @@ class SourceRuleTest {
     }
 
     @Test
+    fun malformedTemplateDoesNotRecurse() {
+        val interpreter = RuleInterpreter()
+        assertEquals("", interpreter.extractWithScripts(node("""<div class="x">月下</div>"""), "@CSS:.x@text{{"))
+        assertEquals("", interpreter.extractWithScripts(node("""<div class="x">月下</div>"""), "{{@CSS:.x@text"))
+    }
+
+    @Test
+    fun cleanupInsideATemplateStaysWithTheNestedRule() {
+        val html = """<div class="x">月下</div>"""
+        assertEquals(
+            "前缀明下",
+            RuleInterpreter().extractWithScripts(
+                node(html),
+                "前缀{{@CSS:.x@text##月##明}}",
+            ),
+        )
+    }
+
+    @Test
     fun fieldTemplateErrorsYieldAnEmptyFieldInsteadOfFailingTheSource() {
         val hits = RuleEngine.search(
             """<div class="b"><a href="/b/12">月下</a></div>""",

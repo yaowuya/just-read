@@ -40,9 +40,9 @@ object ContentReplacement {
 
     /** Splits one field selector from its optional `##pattern##replacement` cleanup. */
     fun parseField(branch: String): FieldRule {
-        val first = branch.indexOf("##")
+        val first = firstCleanupIndex(branch)
         if (first < 0) return FieldRule(branch.trimEnd(), null, "", false)
-        val second = branch.indexOf("##", first + 2)
+        val second = firstCleanupIndex(branch, first + 2)
         val (replacement, firstMatchOnly) = replacementParts(
             if (second < 0) "" else branch.substring(second + 2),
         )
@@ -52,6 +52,31 @@ object ContentReplacement {
             replacement = replacement,
             firstMatchOnly = firstMatchOnly,
         )
+    }
+
+    /**
+     * `##` inside a `{{...}}` template belongs to the nested rule's cleanup, not the field.
+     * Skip template bodies so a prefix template such as `前缀{{@CSS:.x@text##月##明}}` keeps
+     * its complete base rule.
+     */
+    private fun firstCleanupIndex(branch: String, from: Int = 0): Int {
+        var depth = 0
+        var index = from
+        while (index < branch.length - 1) {
+            when {
+                branch.startsWith("{{", index) -> {
+                    depth++
+                    index += 2
+                }
+                branch.startsWith("}}", index) && depth > 0 -> {
+                    depth--
+                    index += 2
+                }
+                depth == 0 && branch.startsWith("##", index) -> return index
+                else -> index++
+            }
+        }
+        return -1
     }
 
     private fun replacementParts(replacement: String): Pair<String, Boolean> {

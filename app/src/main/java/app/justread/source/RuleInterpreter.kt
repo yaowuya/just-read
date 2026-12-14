@@ -402,7 +402,9 @@ class RuleInterpreter(
         firstOnly: Boolean,
     ): String {
         val matches = template.findAll(rule).toList()
-        if (matches.isEmpty()) return extractPrepared(input, rule, firstOnly, rawSource, baseUrl)
+        // extractSingle only calls this when the rule contains "{{". No complete match means the
+        // template is malformed; re-entering extractPrepared with the same text recurses forever.
+        if (matches.isEmpty()) return ""
         val prefixRaw = rule.substring(0, matches.first().range.first)
         val prefix = prefixRaw.trim()
         val extractedPrefix = if (prefix.isEmpty()) {
