@@ -81,8 +81,9 @@ fun JustReadRoot(model: LibraryViewModel) {
                 }
             }
         }
-        LaunchedEffect(message) {
-            if (!message.isNullOrBlank()) {
+        // 阅读器会在正文上方显示自己的轻提示；全局 Snackbar 只在其他页面接管。
+        LaunchedEffect(message, reader) {
+            if (!reader && !message.isNullOrBlank()) {
                 snackbar.showSnackbar(message)
                 if (model.message == message) model.clearMessage()
             }

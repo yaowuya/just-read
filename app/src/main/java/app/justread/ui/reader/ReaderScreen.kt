@@ -6,6 +6,7 @@ import android.content.Context
 import android.graphics.Typeface
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -37,11 +39,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.BorderColor
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ChevronLeft
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.FormatListBulleted
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SwapHoriz
@@ -73,6 +77,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -231,6 +236,32 @@ private fun ReaderContent(
     var handledRefresh by remember { mutableIntStateOf(0) }
     var refreshError by remember { mutableStateOf<String?>(null) }
     var editor by remember { mutableStateOf<NoteEditorTarget?>(null) }
+    var readerHint by remember { mutableStateOf<String?>(null) }
+    // 每次提示都换 token：文案相同也要重新计时，不能让上一次的 2.2 秒延时提前收掉它。
+    var readerHintToken by remember { mutableIntStateOf(0) }
+    var hintBottomBarHeight by remember { mutableIntStateOf(0) }
+    var hintSelectionBarHeight by remember { mutableIntStateOf(0) }
+    var hintFooterHeight by remember { mutableIntStateOf(0) }
+
+    fun showReaderHint(text: String) {
+        readerHint = text
+        readerHintToken++
+    }
+
+    // 阅读器打开时由这里接住 model.message，显示在正文上方的轻提示里，不再走全宽 Snackbar。
+    val incomingMessage = model.message
+    LaunchedEffect(incomingMessage) {
+        if (!incomingMessage.isNullOrBlank()) {
+            showReaderHint(incomingMessage)
+            if (model.message == incomingMessage) model.clearMessage()
+        }
+    }
+    LaunchedEffect(readerHintToken) {
+        if (readerHint != null) {
+            delay(2200)
+            readerHint = null
+        }
+    }
 
     val meta: ChapterMeta = book.chapters.getOrNull(chapter) ?: book.chapters.last()
     val body = loaded?.takeIf { it.id == meta.id }?.text
@@ -708,6 +739,7 @@ private fun ReaderContent(
         Row(
             Modifier
                 .align(Alignment.BottomCenter)
+                .onSizeChanged { hintFooterHeight = it.height }
                 .fillMaxWidth()
                 .padding(horizontal = margin)
                 .padding(bottom = navBottom + if (shortScreen) 10.dp else 14.dp)
@@ -732,6 +764,7 @@ private fun ReaderContent(
             Row(
                 Modifier
                     .align(Alignment.BottomCenter)
+                    .onSizeChanged { hintSelectionBarHeight = it.height }
                     .padding(bottom = navBottom + 56.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(tones.ink)
@@ -799,8 +832,31 @@ private fun ReaderContent(
                     onNotes = { sheet = ReaderSheet.Notes },
                     onTypography = { sheet = ReaderSheet.Typography },
                     sourceEnabled = book.remote || book.archiveKey != null,
+                    modifier = Modifier.onSizeChanged { hintBottomBarHeight = it.height },
                 )
             }
+        }
+
+        readerHint?.let { text ->
+            ReaderHintCard(
+                text = text,
+                tones = tones,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 24.dp)
+                    .padding(
+                        bottom = with(density) {
+                            readerHintBottomInset(
+                                chrome = chrome,
+                                selecting = selectedQuote.isNotEmpty(),
+                                bottomBarHeight = hintBottomBarHeight,
+                                selectionBarHeight = hintSelectionBarHeight,
+                                footerHeight = hintFooterHeight,
+                                gap = 12.dp.roundToPx(),
+                            ).toDp()
+                        },
+                    ),
+            )
         }
     }
 
@@ -1041,8 +1097,9 @@ private fun ReaderBottomBar(
     onNotes: () -> Unit,
     onTypography: () -> Unit,
     sourceEnabled: Boolean,
+    modifier: Modifier = Modifier,
 ) {
-    Column(Modifier.fillMaxWidth().background(tones.panel)) {
+    Column(modifier.fillMaxWidth().background(tones.panel)) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(tones.line))
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 18.dp).heightIn(min = 45.dp),
@@ -1061,6 +1118,58 @@ private fun ReaderBottomBar(
             ToolButton("排版", Icons.Outlined.TextFields, tones, onTypography, Modifier.weight(1f))
         }
         Spacer(Modifier.height(WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding().coerceAtLeast(15.dp)))
+    }
+}
+
+/**
+ * 阅读器轻提示的底部留白（像素）：工具栏或选区操作条正在显示时整段让到它的上方，
+ * 其余时候只越过页脚。三个高度均由各自布局的 onSizeChanged 实测，会随系统字号与导航栏高度变化。
+ */
+internal fun readerHintBottomInset(
+    chrome: Boolean,
+    selecting: Boolean,
+    bottomBarHeight: Int,
+    selectionBarHeight: Int,
+    footerHeight: Int,
+    gap: Int,
+): Int = when {
+    chrome && bottomBarHeight > 0 -> bottomBarHeight + gap
+    selecting && selectionBarHeight > 0 -> selectionBarHeight + gap
+    else -> footerHeight + gap
+}
+
+/** 阅读器自己的轻量提示：短胶囊浮在正文上方，用当前纸色取色，不占满整行。 */
+@Composable
+private fun ReaderHintCard(text: String, tones: ReaderTones, modifier: Modifier = Modifier) {
+    val shape = RoundedCornerShape(50)
+    Row(
+        modifier
+            .widthIn(max = 320.dp)
+            .shadow(6.dp, shape)
+            .clip(shape)
+            .background(tones.panel)
+            .border(1.dp, tones.line, shape)
+            .padding(start = 12.dp, end = 14.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        // 轻提示没有单独的类型参数，“已…”是成功反馈的既有文案约定，其余按中性提示配图标。
+        val confirmation = text.startsWith("已")
+        Icon(
+            if (confirmation) Icons.Outlined.CheckCircle else Icons.Outlined.Info,
+            null,
+            tint = tones.ink,
+            modifier = Modifier.size(16.dp),
+        )
+        Text(
+            text,
+            color = tones.ink,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
     }
 }
 
