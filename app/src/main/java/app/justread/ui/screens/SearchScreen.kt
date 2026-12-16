@@ -440,14 +440,17 @@ private fun SearchProgressHeader(
     onStop: () -> Unit, onContinue: () -> Unit, onRetry: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    // 进度与失败数同排；长数字时允许缩小字号，但保持单行，避免把“失败”拆到下一行。
+    val metaStyle = CaptionStyle.copy(fontSize = 11.sp, lineHeight = 16.sp)
     Row(Modifier.fillMaxWidth().heightIn(min = 54.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(buildAnnotatedString {
-            withStyle(SpanStyle(color = colors.onSurface, fontSize = 14.sp, fontWeight = FontWeight.Medium)) { append("$count") }
+            withStyle(SpanStyle(color = colors.onSurface, fontSize = 12.sp, fontWeight = FontWeight.Medium)) { append("$count") }
             append(" 本书")
             append(if (total == 0) " · 书架与本地" else " · 已搜索 $done/$total 个源")
-            // 失败数与进度同排，不再单独占一行。
-            if (failures > 0) withStyle(SpanStyle(color = colors.error)) { append(" · $failures 个源失败") }
-        }, Modifier.weight(1f), color = colors.onSurfaceVariant, style = CaptionStyle, maxLines = 2)
+            // 失败数与进度同排，沿用换源进度条的说明文字颜色，不用红色单独强调。
+            if (failures > 0) append(" · $failures 个源失败")
+        }, Modifier.weight(1f), color = colors.onSurfaceVariant, style = metaStyle, maxLines = 1, softWrap = false,
+            overflow = TextOverflow.Ellipsis)
         when {
             pending -> TextActionButton("停止", onStop)
             paused -> TextActionButton("继续", onContinue)
@@ -745,13 +748,13 @@ internal fun RemoteBookPage(
         }
     }
 
-    fun read(index: Int?) {
+    fun read(index: Int?, anchor: app.justread.reader.Anchor? = null) {
         if (busy) return
         error = ""
         busy = true
         scope.launch {
             try {
-                val detail = loaded ?: model.previewRemote(active).also { loaded = it }
+                val detail = loaded ?: existing ?: model.previewRemote(active).also { loaded = it }
                 // 未指定章节时优先回到上次阅读位置；否则从第一个可读章节开始，跳过卷标和未购付费章。
                 val prior = existing.takeIf { index == null && hasProgress }
                 val picked = index
@@ -759,15 +762,18 @@ internal fun RemoteBookPage(
                         detail.chapters.getOrNull(i)?.let { !it.volume && !it.locked } == true
                     }
                     ?: detail.chapters.indexOfFirst { !it.volume && !it.locked }
-                if (picked < 0 || detail.chapters.getOrNull(picked)?.let { it.volume || it.locked } == true) {
+                val chapter = detail.chapters.getOrNull(picked)
+                if (chapter == null || chapter.volume || (chapter.locked && !chapter.cached)) {
                     error = "这本书没有可读目录。"
                     // 当前来源没有可读目录时，直接给出其它来源，省去用户再找入口。
                     if (alternatives.isNotEmpty()) sourcesOpen = true
                 } else {
                     val saved = model.addRemote(detail)
-                    val at = saved.chapters.indexOfFirst { it.id == detail.chapters[picked].id }.takeIf { it >= 0 }
+                    val at = saved.chapters.indexOfFirst { it.id == chapter.id }.takeIf { it >= 0 }
                     val resume = prior?.takeIf { it.chapterIndex == picked }
-                    onOpen(saved, at, resume?.paragraphIndex ?: 0, resume?.characterOffset ?: 0)
+                    val destination = anchor.takeIf { at != null }
+                    onOpen(saved, at, destination?.paragraph ?: resume?.paragraphIndex ?: 0,
+                        destination?.offset ?: resume?.characterOffset ?: 0)
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) {
@@ -901,10 +907,15 @@ internal fun RemoteBookPage(
     }
     val detail = loaded
     if (catalogOpen && detail != null) {
-        CatalogDialog(detail, onDismiss = { catalogOpen = false }, onSelect = { index ->
-            catalogOpen = false
-            read(index)
-        })
+        app.justread.ui.reader.BookDirectory(
+            model = model, file = snapshot.file, book = detail,
+            currentChapter = existing?.chapterIndex?.takeIf { hasProgress },
+            onClose = { catalogOpen = false }, allowVolumes = false,
+            onSelect = { index, anchor ->
+                catalogOpen = false
+                read(index, anchor)
+            },
+        )
     }
     if (sourcesOpen) {
         ModalBottomSheet(

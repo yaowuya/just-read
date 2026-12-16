@@ -29,6 +29,22 @@ class ReaderNavigationTest {
         assertEquals(ChapterTurnTarget.None, chapterTurnTarget(2, 3, 0, true))
     }
 
+    @Test fun readerChromeShowsChapterTotalAndChapterPageProgress() {
+        assertEquals("1 / 253", readerChapterProgress(0, 253))
+        assertEquals("188 / 188", readerChapterProgress(187, 188))
+        assertEquals("0% · 1/13", readerPageProgress(0, 0, 13))
+        assertEquals("99% · 24/24", readerPageProgress(99, 23, 24))
+    }
+
+    @Test fun tocFocusRowCentersCurrentChapterWithTwoRowsOfContext() {
+        assertEquals(0, tocFocusRow(0, 0, descending = false))
+        assertEquals(0, tocFocusRow(10, 0, descending = false))
+        assertEquals(0, tocFocusRow(10, 1, descending = false))
+        assertEquals(3, tocFocusRow(10, 5, descending = false))
+        assertEquals(2, tocFocusRow(10, 5, descending = true))
+        assertEquals(6, tocFocusRow(10, 1, descending = true))
+    }
+
     @Test fun edgeTurnRequiresAnIdleReader() {
         assertTrue(boundaryTurnAllowed(false, false, false, false, false))
         assertFalse(boundaryTurnAllowed(true, false, false, false, false))

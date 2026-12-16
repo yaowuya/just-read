@@ -22,7 +22,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
@@ -53,6 +52,7 @@ import app.justread.ui.PrimaryButton
 import app.justread.ui.ReadingAssistant
 import app.justread.ui.SecondaryButton
 import app.justread.ui.TaskHeading
+import app.justread.ui.reader.BookDirectory
 import app.justread.ui.shelfStatus
 import app.justread.ui.theme.bodyGutter
 
@@ -202,10 +202,15 @@ fun BookDetails(
         when (section) {
             "cache" -> app.justread.ui.reader.CacheRangeDialog(model, book, book.chapterIndex, app.justread.ui.reader.readerTones(file.settings.theme)) { section = null }
             "cleanup" -> app.justread.ui.reader.CacheCleanupDialog(model, book, book.chapterIndex, app.justread.ui.reader.readerTones(file.settings.theme)) { section = null }
-            "toc" -> CatalogDialog(book, onDismiss = { section = null }, onSelect = { index ->
-                section = null
-                bookRead(index, 0, 0)
-            })
+            "toc" -> BookDirectory(
+                model = model, file = file, book = book,
+                currentChapter = book.chapterIndex.takeIf { book.lastOpenedAt != null },
+                onClose = { section = null },
+                onSelect = { index, anchor ->
+                    section = null
+                    bookRead(index, anchor.paragraph, anchor.offset)
+                },
+            )
             "sources" -> DetailSourcesDialog(book, library.catalogVariants[book.id].orEmpty(), model, onDismiss = { section = null },
                 onSources = onSources)
             "groups" -> AlertDialog(onDismissRequest = { section = null }, title = { Text("书架分组") }, text = {
@@ -258,33 +263,6 @@ internal fun DetailMetric(value: String, label: String, modifier: Modifier) {
         Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
             textAlign = TextAlign.Center)
     }
-}
-
-/** 目录弹窗；远程预览和已在书架的书共用同一套章节可用性与选择规则。 */
-@Composable
-internal fun CatalogDialog(book: Book, onDismiss: () -> Unit, onSelect: (Int) -> Unit) {
-    var query by rememberSaveable { mutableStateOf("") }
-    val entries = remember(book.chapters, query) { book.chapters.withIndex().filter { it.value.title.contains(query.trim(), true) } }
-    AlertDialog(onDismissRequest = onDismiss, title = { Text("目录 · ${book.tocCount.takeIf { it > 0 } ?: book.chapters.size}") }, text = {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), label = { Text("查找章节") }, singleLine = true)
-            if (entries.isEmpty()) Text("没有匹配的章节。")
-            LazyColumn(Modifier.heightIn(max = 430.dp)) {
-                items(entries, key = { it.index }) { (index, chapter) ->
-                    val canFetch = !book.metadataOnly && book.sourceId != null && chapter.url != null && !chapter.locked
-                    val available = !book.metadataOnly && (chapter.cached || canFetch || chapter.volume)
-                    TextButton(onClick = { onSelect(index) }, enabled = available, modifier = Modifier.fillMaxWidth(),
-                        colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
-                            disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )) {
-                        Text(chapter.catalogLabel, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        if (available && book.lastOpenedAt != null && book.chapterIndex == index) Text("当前")
-                        if (!available) Text("仅目录", style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-            }
-        }
-    }, confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } })
 }
 
 @Composable

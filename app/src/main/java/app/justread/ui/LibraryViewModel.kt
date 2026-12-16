@@ -19,12 +19,17 @@ import app.justread.domain.ReaderSettings
 import app.justread.importing.EpubImporter
 import app.justread.importing.ImportedBook
 import app.justread.importing.TxtImporter
+import app.justread.reader.ChapterCache
 import app.justread.reader.PrefetchFailures
+import app.justread.reader.sameChapter
 import app.justread.source.SearchHit
 import app.justread.source.SourceImport
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -64,6 +69,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     private var loadJob: Job? = null
     private var activeWorks = 0
     private val prefetchJobs = mutableMapOf<String, Job>()
+    private val prefetchLoads = mutableMapOf<String, Deferred<Boolean>>()
     private val prefetchFailures = PrefetchFailures()
     private val positions = Channel<PositionUpdate>(Channel.UNLIMITED)
     var searchPending by mutableStateOf(false)
@@ -316,10 +322,12 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         book: Book, start: Int, count: Int, stopped: () -> Boolean,
         report: (app.justread.reader.CacheProgress) -> Unit,
     ) {
-        prefetchJobs.remove(book.id)?.cancel()
-        app.justread.reader.ChapterCache.download(book, start, count, { library.value.file }, repository::unmetered, stopped, report) { index ->
-            // Recheck Wi-Fi inside the chapter lock as well, after waiting for another request.
-            repository.ensureChapter(book.id, index, userInitiated = false).isNotEmpty()
+        stopPrefetch(book.id)
+        val sources = library.value.file.sources
+        ChapterCache.download(book, start, count, { library.value.file }, repository::wifiConnected, stopped, report) { index ->
+            val sourceId = book.chapters[index].sourceOf(book)
+            val source = sources.firstOrNull { it.url == sourceId && it.enabled }
+            source != null && repository.cacheChapter(book, index, source).isNotEmpty()
         }
     }
 
@@ -490,32 +498,61 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     private fun chapterId(bookId: String, index: Int): String? =
         library.value.file.books.firstOrNull { it.id == bookId }?.chapters?.getOrNull(index)?.id
 
-    fun prefetch(bookId: String, index: Int) {
+    internal fun stopPrefetch(bookId: String) {
         prefetchJobs.remove(bookId)?.cancel()
-        val book = library.value.file.books.find { it.id == bookId } ?: return
-        if (!book.remote) return
-        prefetchJobs[bookId] = viewModelScope.launch {
-            val neighbors = buildList {
-                add(index + 1)
-                add(index - 1)
-                for (step in 2..10) add(index + step)
-                for (step in 2..10) add(index - step)
-            }.filter { it in book.chapters.indices }.take(10)
-            for (target in neighbors) {
-                val chapter = book.chapters[target]
-                if (chapter.cached || chapter.volume || chapter.locked) continue
-                if (!prefetchFailures.shouldTry(bookId, chapter.id)) continue
-                try {
-                    repository.ensureChapter(bookId, target, false)
-                    prefetchFailures.success(bookId, chapter.id)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    prefetchFailures.failure(bookId, chapter.id)
-                    // The reader can still fetch this chapter on demand.
+    }
+
+    /** 等上一轮已发出的下载结束，只在原目录上预读附近最多十个位置。 */
+    internal fun prefetch(bookId: String, index: Int) {
+        stopPrefetch(bookId)
+        val file = library.value.file
+        val book = file.books.find { it.id == bookId } ?: return
+        if (!ChapterCache.available(book) || index !in book.chapters.indices || file.sources.none { it.url == book.sourceId && it.enabled }) return
+        val neighbors = buildList {
+            add(index + 1)
+            add(index - 1)
+            for (step in 2..10) add(index + step)
+            for (step in 2..10) add(index - step)
+        }.filter { it in book.chapters.indices }.take(10)
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                prefetchLoads[bookId]?.join()
+                for (target in neighbors) {
+                    val latest = library.value.file.books.find { it.id == bookId }
+                    if (!book.sameChapter(latest, target) || latest?.chapters?.size != book.chapters.size) break
+                    val chapter = latest.chapters[target]
+                    if (chapter.cached || chapter.volume || chapter.locked || chapter.url.isNullOrBlank()) continue
+                    if (!prefetchFailures.shouldTry(bookId, chapter.id)) continue
+                    val source = file.sources.firstOrNull { it.url == chapter.sourceOf(book) && it.enabled } ?: continue
+                    if (!prefetchChapter(book, target, source)) break
                 }
+            } finally {
+                if (prefetchJobs[bookId] === coroutineContext[Job]) prefetchJobs.remove(bookId)
             }
         }
+        prefetchJobs[bookId] = job
+        job.start()
+    }
+
+    /** 让正在下载的章节正常落盘，前台打开同一章会等同一个章节锁。 */
+    private suspend fun prefetchChapter(book: Book, index: Int, source: BookSource): Boolean {
+        val chapterId = book.chapters[index].id
+        val pending = viewModelScope.async(start = CoroutineStart.LAZY) {
+            try {
+                val saved = repository.cacheChapter(book, index, source).isNotEmpty()
+                if (saved) prefetchFailures.success(book.id, chapterId)
+                saved
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                prefetchFailures.failure(book.id, chapterId)
+                true
+            } finally {
+                prefetchLoads.remove(book.id)
+            }
+        }
+        prefetchLoads[book.id] = pending
+        return pending.await()
     }
 
     fun bookmark(bookId: String, chapter: Int, paragraph: Int, quote: String, characterOffset: Int = 0) = work {

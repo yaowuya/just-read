@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -99,6 +98,29 @@ internal data class CandidateView(
     val readable: Boolean,
 )
 
+/** 目录序号用于核对书源间的目标章。 */
+internal fun candidateChapterLabel(view: CandidateView): String {
+    val book = view.row.book
+    val total = book.tocCount.takeIf { it > 0 } ?: book.chapters.size
+    val progress = if (total > 0) "第 ${view.chapterIndex + 1}/$total 章" else "第 ${view.chapterIndex + 1} 章"
+    val title = view.chapterTitle.trim()
+    return if (title.isEmpty()) "章节：$progress" else "章节：$progress · $title"
+}
+
+private val bookWordCount = Regex("""(?:约\s*)?(?:\d+|\d{1,3}(?:[,，]\d{3})+)(?:\.\d+)?\s*[千万亿kKmMwW]?\s*(?:字|words?)?""")
+
+internal fun candidateWordLabel(view: CandidateView): String {
+    val measured = view.row.words
+    if (measured > 0) return "本章字数：${formatCount(measured)}"
+    val metadata = view.row.book.wordCount.trim()
+    if (!bookWordCount.matches(metadata) || metadata.none { it in '1'..'9' }) return "本章字数：暂未获取"
+    val formatted = metadata.toLongOrNull()?.let { String.format(Locale.ROOT, "%,d", it) } ?: metadata
+    return "全书字数：$formatted"
+}
+
+internal fun candidateLatestLabel(view: CandidateView): String =
+    view.row.book.latestChapter.trim().takeIf { it.isNotEmpty() }?.let { "最新：$it" } ?: "最新：暂无"
+
 /**
  * 过滤并按当前排序返回候选。纯函数，便于验证匹配优先、筛选组合和同字数书源顺序。
  * [scopeUrls] 为 null 表示全部书源；否则只保留这些来源的候选。
@@ -111,6 +133,7 @@ internal fun orderedCandidates(
     scopeUrls: Set<String>?,
     needle: String,
     sourceOrder: Map<String, Int>,
+    matchWordTiebreak: Boolean = true,
 ): List<CandidateView> {
     val query = needle.trim()
     val filtered = views.filter { view ->
@@ -126,7 +149,7 @@ internal fun orderedCandidates(
         SourceSort.Match -> filtered.sortedWith(
             compareByDescending<CandidateView> { it.confident }
                 .thenByDescending { it.readable }
-                .thenByDescending { it.row.words }
+                .thenByDescending { if (matchWordTiebreak) it.row.words else 0 }
                 .thenBy { sourceOrder[it.row.source.url] ?: Int.MAX_VALUE },
         )
         SourceSort.Words -> filtered.sortedWith(
@@ -246,7 +269,14 @@ internal fun ChangeSourceSheet(
     LaunchedEffect(modeOptions) {
         if (modeOptions.none { it.first == mode }) mode = modeOptions.first().first
     }
-    // 阅读页换源打开即恢复同一范围的上次结果，或对全部可搜索来源发起查找。
+    val resetPosition = resetsReadingProgress(mode, settings)
+    fun requestFor(range: Set<String>, options: ChangeSourceSettings): ChangeRequest {
+        val fromStart = resetsReadingProgress(mode, options)
+        val originChapter = current?.let { it.chapters.getOrNull(it.chapterIndex)?.id }
+        return ChangeRequest(ids, range, options, single, keyword.takeIf { single },
+            resetPosition = fromStart, originChapterId = originChapter.takeIf { single && !fromStart })
+    }
+    // 阅读页换源打开即恢复同一目标章节的上次结果，或对全部可搜索来源发起查找。
     var autoStarted by remember { mutableStateOf(false) }
     LaunchedEffect(autoStart, input, defaultScope) {
         if (!autoStart || autoStarted || input != null || defaultScope.isEmpty()) return@LaunchedEffect
@@ -256,7 +286,7 @@ internal fun ChangeSourceSheet(
         status = ""
         omitted = emptySet()
         manualReload = false
-        val request = ChangeRequest(ids, range, settings, single, keyword.takeIf { single })
+        val request = requestFor(range, settings)
         if (!task.restore(request)) task.start(request)
     }
     LaunchedEffect(groupUrls) {
@@ -281,7 +311,7 @@ internal fun ChangeSourceSheet(
         omitted = emptySet()
         manualReload = manual
         picking = false
-        task.start(ChangeRequest(ids, available, options, single, keyword.takeIf { single }))
+        task.start(requestFor(available, options))
     }
     fun showSourcePicker() {
         val previous = input?.sources.orEmpty().intersect(allSourceUrls)
@@ -300,6 +330,9 @@ internal fun ChangeSourceSheet(
         // 旧范围已停用时让用户重新选源，避免重试无反馈或擅自扩大范围。
         if (range.isEmpty() && allSourceUrls.isNotEmpty()) showSourcePicker()
         else startSearch(range, manual, options)
+    }
+    LaunchedEffect(resetPosition, input?.resetPosition) {
+        if (single && !picking && input != null && input.resetPosition != resetPosition) refresh(true, settings)
     }
     fun apply(rows: List<SourceChange>, targetMode: String) {
         if (applying || input == null) return
@@ -391,18 +424,14 @@ internal fun ChangeSourceSheet(
         val colors = MaterialTheme.colorScheme
         val activeChange = if (input == null) null else (preview ?: task.partial).firstOrNull { it.book.id == current?.id }
         val candidates = activeChange?.candidates.orEmpty()
-        val resetPosition = resetsReadingProgress(mode, settings)
         val matchStart = remember(current, resetPosition) { current?.let { sourceChangeStart(it, mode, settings) } }
-        val allViews = remember(matchStart, candidates, resetPosition) {
-            // 查找测的是原进度对应章。整本从头换源时，旧字数不能作为新目标章的测量结果。
-            val rows = if (resetPosition) candidates.map { it.copy(words = 0) } else candidates
-            candidateViews(matchStart, rows)
-        }
+        val allViews = remember(matchStart, candidates) { candidateViews(matchStart, candidates) }
         val sourceOrder = remember(sources) { sources.withIndex().associate { it.value.url to it.index } }
         val scopeUrls = if (scopeMode == "group" && groupUrls.isNotEmpty()) groupUrls else null
         val needle = filter.trim()
-        val orderedViews = remember(allViews, sortMode, readableOnly, confidentOnly, scopeUrls, needle, sourceOrder) {
-            orderedCandidates(allViews, sortMode, readableOnly, confidentOnly, scopeUrls, needle, sourceOrder)
+        val orderedViews = remember(allViews, sortMode, readableOnly, confidentOnly, scopeUrls, needle, sourceOrder, settings.sortByWordCount) {
+            orderedCandidates(allViews, sortMode, readableOnly, confidentOnly, scopeUrls, needle, sourceOrder,
+                matchWordTiebreak = settings.sortByWordCount)
         }
         val filtering = needle.isNotEmpty() || readableOnly || confidentOnly || scopeUrls != null
         val activeFilterCount = (if (scopeUrls != null) 1 else 0) + (if (confidentOnly) 1 else 0)
@@ -593,7 +622,8 @@ internal fun candidateViews(current: Book?, rows: List<Candidate>): List<Candida
     val chapter = chapters.getOrNull(index)
     val readable = choice != null && chapter.canLoadSourceChapter()
     CandidateView(
-        row = row,
+        // 字数是按某一目标章量的；换源目标章变了，别的章的旧字数不能继续展示。
+        row = if (readable && row.wordChapterId == chapter?.id) row else row.copy(words = 0),
         chapterIndex = index,
         chapterTitle = chapter?.title.orEmpty(),
         confident = readable && choice?.confident == true,
@@ -730,9 +760,9 @@ private fun LazyListScope.sourceResultItems(
                     SourceCurrentRow(checkNotNull(current), sourceLabel, readingTitle)
                 }
             }
-            itemsIndexed(candidates, key = { _, view -> view.row.source.url }) { index, view ->
-                Box(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
-                    SourceCandidateRow(view, canSwitch(view), { onSwitch(view.row) }, index < candidates.lastIndex)
+            items(candidates, key = { it.row.source.url }) { view ->
+                Box(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 5.dp)) {
+                    SourceCandidateRow(view, canSwitch(view)) { onSwitch(view.row) }
                 }
             }
         }
@@ -1117,9 +1147,9 @@ private fun SourceCandidateRow(
     view: CandidateView,
     enabled: Boolean,
     onSwitch: () -> Unit,
-    showDivider: Boolean,
 ) {
     val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(15.dp)
     val rowClick = if (view.readable && enabled) {
         Modifier.clickable(
             role = Role.Button,
@@ -1127,7 +1157,11 @@ private fun SourceCandidateRow(
             onClick = onSwitch,
         )
     } else Modifier
-    Column(Modifier.fillMaxWidth().then(rowClick).padding(start = 14.dp, end = 12.dp, top = 9.dp)) {
+    Column(
+        Modifier.fillMaxWidth().clip(shape).background(colors.surface)
+            .border(1.dp, colors.outlineVariant, shape).then(rowClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+    ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 view.row.source.name, Modifier.weight(1f), style = SourceRowTitleText, color = colors.onSurface,
@@ -1142,27 +1176,37 @@ private fun SourceCandidateRow(
             }
         }
         Spacer(Modifier.height(4.dp))
-        if (view.readable) {
-            val chapter = view.chapterTitle.ifBlank { "第 ${view.chapterIndex + 1} 章" }
-            val match = if (view.confident) "位置已匹配" else "需确认位置"
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        val author = view.row.book.author.trim()
+        if (author.isNotEmpty()) {
+            Text(
+                "作者：$author", style = SourceMetaText, color = colors.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(3.dp))
+        }
+        val match = if (view.readable && !view.confident) " · 需确认位置" else ""
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            if (view.row.book.chapters.isNotEmpty()) {
                 Text(
-                    "$chapter · $match", style = SourceCaptionText, color = colors.onSurfaceVariant,
+                    candidateChapterLabel(view) + match, style = SourceMetaText, color = colors.onSurfaceVariant,
                     maxLines = 2, overflow = TextOverflow.Ellipsis,
                 )
+            }
+            Text(
+                candidateWordLabel(view), style = SourceMetaText.copy(fontWeight = FontWeight.Medium),
+                color = colors.onSurface,
+            )
+            Text(
+                candidateLatestLabel(view), style = SourceCaptionText, color = colors.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            if (!view.readable) {
                 Text(
-                    if (view.row.words > 0) "${formatCount(view.row.words)} 字 · 已读到正文" else "切换时校验正文",
+                    if (view.row.book.metadataOnly) "仅收录书目与目录，暂不可切换" else "目标章节暂无可用正文，暂不可切换",
                     style = SourceCaptionText, color = colors.onSurfaceVariant,
                 )
             }
-        } else {
-            Text(
-                if (view.row.book.metadataOnly) "仅收录书目与目录，暂不可切换" else "目标章节暂无可用正文，暂不可切换",
-                style = SourceMetaText, color = colors.onSurfaceVariant,
-            )
         }
-        Spacer(Modifier.height(12.dp))
-        if (showDivider) HorizontalDivider(color = colors.outlineVariant)
     }
 }
 

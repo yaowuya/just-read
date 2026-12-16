@@ -16,6 +16,8 @@ import kotlinx.coroutines.launch
 internal data class ChangeRequest(
     val ids: List<String>, val sources: Set<String>, val options: ChangeSourceSettings,
     val single: Boolean, val keyword: String?,
+    val resetPosition: Boolean = false,
+    val originChapterId: String? = null,
 )
 
 private typealias ChangeScan = suspend (
@@ -33,6 +35,7 @@ internal class SourceChangeSession(private val scope: CoroutineScope, private va
         repository.previewChanges(
             input.ids, input.sources, input.options, input.single, input.keyword,
             progress = progress, onPreview = onPreview, skip = skip, onSourceDone = onSourceDone,
+            resetPosition = input.resetPosition,
         )
     })
 
@@ -82,6 +85,8 @@ internal class SourceChangeSession(private val scope: CoroutineScope, private va
         append('|').append(input.keyword.orEmpty())
         append('|').append(input.sources.sorted().joinToString(","))
         append('|').append(input.options)
+        append('|').append(input.resetPosition)
+        append('|').append(input.originChapterId.orEmpty())
     }
 
     /** 开始一轮新查找；旧缓存展示到本轮候选到达为止，不作为本轮的候选累计。 */

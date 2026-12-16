@@ -8,6 +8,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.*
@@ -172,15 +173,38 @@ class SourceChangeTest {
         assertEquals(0, results.single().failures)
     }
 
-    @Test fun measureIsSkippedWhenWordSortIsOff() = runBlocking {
-        var calls = 0
-        val results = planSourceChanges(listOf(old), listOf(two), ChangeSourceSettings(sortByWordCount = false),
+    @Test fun sourceTimeLimitDoesNotDiscardAlreadyMatchedCatalog() = runTest {
+        val result = planSourceChanges(listOf(old), listOf(two), ChangeSourceSettings(),
+            search = { source, _ -> listOf(hit(source)) },
+            load = { source, _ -> delay(28_000); candidate(source) },
+            single = true,
+            measure = { _, _, _ -> delay(3_000); 99 },
+        ).single()
+        assertEquals(0, result.failures)
+        assertEquals(0, result.candidates.single().words)
+    }
+
+    @Test fun resettingReadingProgressMeasuresTheOpeningChapter() = runTest {
+        val result = planSourceChanges(listOf(old), listOf(two), ChangeSourceSettings(migrateReadingProgress = false),
+            search = { source, _ -> listOf(hit(source)) },
+            load = { source, _ -> candidate(source) },
+            single = true, resetPosition = true,
+            measure = { _, _, index -> assertEquals(0, index); 99 },
+        ).single().candidates.single()
+        assertEquals(99, result.words)
+        assertEquals(result.book.chapters.first().id, result.wordChapterId)
+    }
+
+    @Test fun candidateWordsAreMeasuredEvenWhenWordSortIsOff() = runBlocking {
+        val calls = mutableListOf<String>()
+        val results = planSourceChanges(listOf(old), listOf(two, three), ChangeSourceSettings(sortByWordCount = false),
             search = { source, _ -> listOf(hit(source)) },
             load = { source, _ -> candidate(source) },
             single = true,
-            measure = { _, _, _ -> calls++; 99 })
-        assertEquals(0, calls)
-        assertEquals(0, results.single().candidates.single().words)
+            measure = { source, _, _ -> calls += source.name; if (source == two) 30 else 90 })
+        assertEquals(setOf("two", "three"), calls.toSet())
+        assertEquals(listOf(two, three), results.single().candidates.map { it.source })
+        assertEquals(listOf(30, 90), results.single().candidates.map { it.words })
     }
 
     @Test fun resumedScanSkipsCompletedSourcesAndReportsEachCompletion() = runBlocking {

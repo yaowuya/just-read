@@ -34,6 +34,22 @@ internal fun chapterTurnTarget(
     else -> ChapterTurnTarget.None
 }
 
+/** Top-right reader label: current chapter position out of the whole catalog. */
+internal fun readerChapterProgress(chapter: Int, chapterCount: Int): String =
+    "${chapter + 1} / $chapterCount"
+
+/** Bottom-right reader label: whole-book percentage plus the current chapter page. */
+internal fun readerPageProgress(percent: Int, page: Int, pageCount: Int): String =
+    "$percent% · ${page + 1}/$pageCount"
+
+/** Keep the current chapter row visible with a little context above it when opening/locating the TOC. */
+internal fun tocFocusRow(chapterCount: Int, chapter: Int, descending: Boolean): Int {
+    if (chapterCount <= 0) return 0
+    val index = chapter.coerceIn(0, chapterCount - 1)
+    val display = if (descending) chapterCount - 1 - index else index
+    return (display - 2).coerceAtLeast(0)
+}
+
 /** Edge swipes must not compete with the tool chrome, sheets, text selection, or a pending load. */
 internal fun boundaryTurnAllowed(
     chrome: Boolean,

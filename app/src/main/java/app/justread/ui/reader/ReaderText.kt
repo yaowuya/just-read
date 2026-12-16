@@ -202,7 +202,8 @@ fun rememberPlaced(
 /**
  * Draws one measured page (or one scrolled paragraph) and turns gestures into
  * reader events: a tap reports its horizontal fraction, a long press reports
- * the character under the finger and follows a drag.
+ * the character under the finger and follows a drag. A retained page remains
+ * readable to accessibility services even while its gestures are disabled.
  */
 @Composable
 fun ReaderPageCanvas(
@@ -217,6 +218,7 @@ fun ReaderPageCanvas(
     onLongPressEnd: () -> Unit,
     onLongPressCancel: () -> Unit,
     modifier: Modifier = Modifier,
+    interactive: Boolean = true,
 ) {
     fun locate(point: Offset): Located {
         if (placed.isEmpty()) return Located(0, 0)
@@ -234,12 +236,14 @@ fun ReaderPageCanvas(
             .semantics {
                 text = pageText
                 if (description.isNotEmpty()) stateDescription = description
-                onClick("显示或收起阅读工具") { tap(0.5f); true }
+                if (interactive) onClick("显示或收起阅读工具") { tap(0.5f); true }
             }
-            .pointerInput(placed) {
+            .pointerInput(placed, interactive) {
+                if (!interactive) return@pointerInput
                 detectTapGestures { offset -> tap(offset.x / size.width.coerceAtLeast(1)) }
             }
-            .pointerInput(placed) {
+            .pointerInput(placed, interactive) {
+                if (!interactive) return@pointerInput
                 detectDragGesturesAfterLongPress(
                     onDragStart = { offset -> start(locate(offset)) },
                     onDrag = { change, _ -> drag(locate(change.position)) },

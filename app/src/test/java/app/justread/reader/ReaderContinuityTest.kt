@@ -35,6 +35,31 @@ class ReaderContinuityTest {
     }
 
     @Test
+    fun previousChapterLandsOnTheLastPageOfItsPreparedText() {
+        val landing = ChapterJump(1, Anchor(), toEnd = true).prepareLanding(
+            listOf("开头", "末尾"),
+            display = { if (it == "末尾") "𠀀甲乙丙丁戊" else it },
+            measure = { paragraphs -> paginate(paragraphs, 4, 0) { it.length } },
+        )
+
+        assertEquals(listOf("开头", "𠀀甲乙丙丁戊"), landing.paragraphs)
+        assertEquals(Anchor(1, 7), landing.anchor)
+        assertTrue(landing.pages.size > 1)
+        assertEquals(landing.pages.lastIndex, pageOfAnchor(landing.pages, landing.anchor))
+    }
+
+    @Test
+    fun scrollingChapterResolvesTheSearchInThePreparedTextWithoutPages() {
+        val landing = ChapterJump(2, Anchor(1), query = "乙").prepareLanding(
+            listOf("第一段", " 甲𠀀乙丙 "), display = { it.trim() }, measure = { emptyList() },
+        )
+
+        assertEquals(Anchor(1, 3), landing.anchor)
+        assertEquals("甲𠀀乙丙", landing.paragraphs[1])
+        assertTrue(landing.pages.isEmpty())
+    }
+
+    @Test
     fun layoutOnlySpacesNewParagraphsInsideThePage() {
         assertEquals(0, paragraphGap(0, 0, 22))
         assertEquals(22, paragraphGap(1, 0, 22))

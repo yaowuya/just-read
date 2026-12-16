@@ -97,7 +97,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import app.justread.domain.Book
 import app.justread.domain.ChapterMeta
 import app.justread.domain.LibraryFile
@@ -108,6 +111,7 @@ import app.justread.domain.markDisplay
 import app.justread.domain.ReaderSettings
 import app.justread.reader.Anchor
 import app.justread.reader.ChapterJump
+import app.justread.reader.ChapterLanding
 import app.justread.reader.ChapterOffsets
 import app.justread.reader.ChapterTurnTarget
 import app.justread.reader.EdgeTurnConnection
@@ -121,6 +125,8 @@ import app.justread.reader.itemOfAnchor
 import app.justread.reader.pageOfAnchor
 import app.justread.reader.paginate
 import app.justread.reader.paragraphGap
+import app.justread.reader.readerChapterProgress
+import app.justread.reader.readerPageProgress
 import app.justread.reader.scrollSlices
 import app.justread.text.TextRules
 import app.justread.ui.LibraryViewModel
@@ -130,6 +136,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -141,7 +148,27 @@ private val anchorSaver = Saver<Anchor, IntArray>(
 )
 
 internal data class FailedChapter(val jump: ChapterJump, val reason: String)
-private class LoadedChapter(val id: String, val text: List<String>)
+private class LoadedChapter(val id: String, val text: List<String>, val prepared: PreparedLayout? = null)
+
+/** Both the visible chapter and the pending destination use identical page measurements. */
+private data class ReaderPagination(val typesetter: ReaderTypesetter, val height: Int, val gap: Int) {
+    fun measure(paragraphs: List<String>, checkpoint: () -> Unit): List<List<PageSlice>> =
+        paginate(paragraphs, height, gap, indentOpening = true) { text, indent ->
+            checkpoint()
+            typesetter.heightOf(text, indent)
+        }
+}
+
+private data class LandingLayout(
+    val display: (String) -> String,
+    val pagination: ReaderPagination?,
+    val ready: Boolean,
+)
+
+private data class PreparedLayout(val layout: LandingLayout, val landing: ChapterLanding)
+
+/** 页缓存只留最近几章的预分页结果：整章段落与切片体积大，不能随已读章节无限累积。 */
+private const val PAGE_CACHE_LIMIT = 5
 
 /** 按书库记录和字符锚点打开正文。保存的纸色决定阅读面，归档版本来自本机记录。 */
 @Composable
@@ -264,14 +291,18 @@ private fun ReaderContent(
     }
 
     val meta: ChapterMeta = book.chapters.getOrNull(chapter) ?: book.chapters.last()
-    val body = loaded?.takeIf { it.id == meta.id }?.text
+    val visibleChapter = loaded?.takeIf { it.id == meta.id }
+    val body = visibleChapter?.text
     val request = pending
     val target = (request?.chapter ?: chapter).coerceIn(0, book.chapters.lastIndex)
     val targetMeta = book.chapters[target]
     val loading = body == null || request != null
-    fun display(raw: String): String = file.markDisplay(book, raw)
-    val paragraphs = remember(body, settings.cleanText, file.textRules, book.sourceId) {
-        if (settings.cleanText) body.orEmpty().map(::display) else body.orEmpty()
+    val display = remember(file.textRules, settings.cleanText, book.id, book.title, book.sourceId) {
+        { raw: String -> file.markDisplay(book, raw) }
+    }
+    val prepared = visibleChapter?.prepared?.takeIf { it.layout.display === display }
+    val paragraphs = remember(body, display) {
+        prepared?.landing?.paragraphs ?: if (settings.cleanText) body.orEmpty().map(display) else body.orEmpty()
     }
     val offsets = remember(paragraphs) { ChapterOffsets(paragraphs) }
     val hasText = remember(paragraphs) { paragraphs.any { it.isNotBlank() } }
@@ -292,33 +323,38 @@ private fun ReaderContent(
 
     // --- text measurement -------------------------------------------------
     var viewport by remember { mutableStateOf(IntSize.Zero) }
-    val typeface by produceState<Typeface?>(null, settings.serif) {
-        value = withContext(Dispatchers.IO) {
-            runCatching { ReaderFonts.load(context, settings.serif) }
-                .getOrDefault(if (settings.serif) Typeface.SERIF else Typeface.SANS_SERIF)
+    val typeface by key(settings.serif) {
+        produceState<Typeface?>(null) {
+            value = withContext(Dispatchers.IO) {
+                runCatching { ReaderFonts.load(context, settings.serif) }
+                    .getOrDefault(if (settings.serif) Typeface.SERIF else Typeface.SANS_SERIF)
+            }
         }
     }
     val fontPx = with(density) { settings.fontSize.sp.toPx() }
     val linePx = fontPx * settings.lineHeight
     val gapPx = with(density) { settings.paragraphSpacing.dp.roundToPx() }
     val typesetter = remember(typeface, fontPx, linePx, viewport.width, settings.boldText) {
-        typeface?.let { ReaderTypesetter(it, fontPx, linePx, viewport.width, settings.boldText) }
+        typeface?.takeIf { viewport.width > 0 }?.let { ReaderTypesetter(it, fontPx, linePx, viewport.width, settings.boldText) }
     }
     val paged = settings.flow != "scrolling"
-    // Each layout owns its result. No page from a prior chapter or width can leak into this one.
-    val layoutState = remember(paragraphs, typesetter, viewport, gapPx, paged) {
-        mutableStateOf(emptyList<List<PageSlice>>())
+    val pagination = typesetter?.takeIf { paged && viewport.height > 0 }?.let { ReaderPagination(it, viewport.height, gapPx) }
+    val landingLayout by rememberUpdatedState(LandingLayout(display, pagination, if (paged) pagination != null else typesetter != null))
+    // 只有分页参数相等才复用：字型、字重、字号、行距或宽高改变都会改变 ReaderPagination；主题只换配色，不参与分页。
+    val pageCache = remember(book.id) { mutableMapOf<String, PreparedLayout>() }
+    fun cachePrepared(id: String, prepared: PreparedLayout) {
+        pageCache.remove(id)
+        pageCache[id] = prepared
+        while (pageCache.size > PAGE_CACHE_LIMIT) pageCache.remove(pageCache.keys.first())
+    }
+    // A new chapter comes with measured pages; ordinary layout changes still reflow from the current anchor.
+    val layoutState = remember(paragraphs, pagination, meta.volume) {
+        mutableStateOf(prepared?.takeIf { it.layout.pagination == pagination }?.landing?.pages.orEmpty())
     }
     val pages by layoutState
     LaunchedEffect(layoutState) {
-        val setter = typesetter ?: return@LaunchedEffect
-        if (!paged || viewport.width <= 0 || viewport.height <= 0 || !hasText) return@LaunchedEffect
-        layoutState.value = withContext(Dispatchers.Default) {
-            paginate(paragraphs, viewport.height, gapPx, indentOpening = true) { text, indent ->
-                ensureActive()
-                setter.heightOf(text, indent)
-            }
-        }
+        if (pagination == null || meta.volume || !hasText || pages.isNotEmpty()) return@LaunchedEffect
+        layoutState.value = withContext(Dispatchers.Default) { pagination.measure(paragraphs) { ensureActive() } }
     }
     val markColors = remember(file.marks, book.id, book.sourceId, meta, body, paragraphs) {
         markHighlights(file.marks, book, meta, body.orEmpty(), paragraphs)
@@ -349,30 +385,48 @@ private fun ReaderContent(
     }
 
     // --- chapter loading --------------------------------------------------
-    // Commit chapter, body and anchor together. Pending destinations are never saved on exit.
-    LaunchedEffect(request, target, targetMeta.id, targetMeta.url, reloadToken) {
+    val loadVersion = reloadToken
+    val loadAttempt = remember(request, target, targetMeta.id, targetMeta.url, targetMeta.sourceOf(book), book.url, loadVersion) { Any() }
+    val activeAttempt by rememberUpdatedState(loadAttempt)
+    LaunchedEffect(loadAttempt) {
         if (request == null && body != null) return@LaunchedEffect
         val jump = request ?: ChapterJump(target, anchor)
-        val generation = reloadToken
+        fun stillRequested() = pending === request && reloadToken == loadVersion && activeAttempt === loadAttempt
         loadError = null
         selection = null
         try {
             val text = model.ensureChapter(book.id, target)
             ensureActive()
-            if (pending != request || generation != reloadToken) return@LaunchedEffect
+            if (!stillRequested()) return@LaunchedEffect
             if (text.none { it.isNotBlank() }) error("这一章还没有正文。")
-            val destination = jump.resolve(text, ::display)
-            loaded = LoadedChapter(targetMeta.id, text)
-            chapter = target
-            anchor = destination
-            pending = null
-            jumpToken++
-            model.record(book, target, if (target == book.chapterIndex) "open" else "switch")
-            model.prefetch(book.id, target)
+            while (true) {
+                val layout = snapshotFlow { landingLayout }.first { it.ready || targetMeta.volume }
+                val cached = pageCache[targetMeta.id]?.takeIf {
+                    it.layout.display === layout.display && it.layout.pagination == layout.pagination
+                }
+                val landing = cached?.landing ?: withContext(Dispatchers.Default) {
+                    jump.prepareLanding(text, display = { ensureActive(); layout.display(it) }) { paragraphs ->
+                        if (targetMeta.volume) emptyList() else layout.pagination?.measure(paragraphs) { ensureActive() }.orEmpty()
+                    }
+                }
+                ensureActive()
+                if (!stillRequested()) return@LaunchedEffect
+                if (layout != landingLayout) continue
+                // Publish the new body, anchor and measured pages together. A reflow never re-fetches the chapter.
+                val prepared = PreparedLayout(layout, landing)
+                loaded = LoadedChapter(targetMeta.id, text, prepared)
+                cachePrepared(targetMeta.id, prepared)
+                chapter = target
+                anchor = if (cached == null) landing.anchor else jump.resolve(landing.paragraphs)
+                pending = null
+                jumpToken++
+                model.record(book, target, if (target == book.chapterIndex) "open" else "switch")
+                break
+            }
         } catch (error: Exception) {
             if (error is CancellationException) throw error
             ensureActive()
-            if (pending != request || generation != reloadToken) return@LaunchedEffect
+            if (!stillRequested()) return@LaunchedEffect
             val reason = error.message ?: "这一章暂时还不能阅读。"
             autoSeconds = 0
             if (body != null) {
@@ -399,8 +453,9 @@ private fun ReaderContent(
             ensureActive()
             if (pending != null || loaded?.id != meta.id) return@LaunchedEffect
             if (reloaded.none { it.isNotBlank() }) error("这一章还没有正文。")
-            anchor = ChapterJump(chapter, anchor).resolve(reloaded, ::display)
+            anchor = ChapterJump(chapter, anchor).resolve(reloaded, display)
             loaded = LoadedChapter(meta.id, reloaded)
+            pageCache.remove(meta.id)
             selection = null
             jumpToken++
             model.message = "已重新载入本章"
@@ -427,7 +482,12 @@ private fun ReaderContent(
         if (sheet != ReaderSheet.Source) delay(400)
         savePosition()
     }
-    DisposableEffect(book.id) { onDispose { savePosition() } }
+    DisposableEffect(book.id) {
+        onDispose {
+            savePosition()
+            model.stopPrefetch(book.id)
+        }
+    }
 
     fun openChapter(index: Int, at: Anchor, toEnd: Boolean = false, query: String? = null) {
         val jump = ChapterJump(index.coerceIn(book.chapters.indices), at, toEnd, query)
@@ -452,7 +512,10 @@ private fun ReaderContent(
     }
 
     // --- paged reader state -----------------------------------------------
-    val pager = rememberPagerState(initialPage = 0) { pages.size.coerceAtLeast(1) }
+    // A chapter commit starts the pager on its resolved page, never on the prior chapter's page number.
+    val pager = key(chapter, meta.id, jumpToken) {
+        rememberPagerState(initialPage = pageOfAnchor(pages, anchor)) { pages.size.coerceAtLeast(1) }
+    }
     val autoHide by rememberUpdatedState(settings.autoHideTools)
     LaunchedEffect(pages, jumpToken, loading) {
         if (loading || pages.isEmpty()) return@LaunchedEffect
@@ -469,6 +532,38 @@ private fun ReaderContent(
         }
     }
     val pauseAuto = loading || refreshing || sheet != null || selection != null || pager.isScrollInProgress
+    var scrolling by remember { mutableStateOf(false) }
+    val contentMoving = if (paged) pager.isScrollInProgress else scrolling
+    val readyToPrefetch = !loading && hasText && (!paged || meta.volume || pages.isNotEmpty())
+    // 首屏就绪后才预读；翻页、弹层或退后台时暂停派发新请求。
+    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    LaunchedEffect(book.id, chapter, loaded?.id, sheet, readyToPrefetch, refreshing, contentMoving, lifecycleState) {
+        model.stopPrefetch(book.id)
+        if (sheet != null || !readyToPrefetch || refreshing || contentMoving || lifecycleState != Lifecycle.State.RESUMED) {
+            return@LaunchedEffect
+        }
+        delay(120)
+        model.prefetch(book.id, chapter)
+    }
+    // 相邻章已缓存时，提前在后台把分页结果算好；切章直接命中页缓存，不再整章重排。
+    LaunchedEffect(book.id, loaded?.id, pagination, display, loading, book.chapters) {
+        val measure = pagination ?: return@LaunchedEffect
+        if (loading || loaded?.id != meta.id || pages.isEmpty()) return@LaunchedEffect
+        for (index in intArrayOf(chapter - 1, chapter + 1)) {
+            val near = book.chapters.getOrNull(index) ?: continue
+            if (index == chapter || !near.cached || near.volume) continue
+            if (pageCache[near.id]?.layout?.let { it.display === display && it.pagination == measure } == true) continue
+            val text = model.paragraphs(book.id, near.id)
+            if (text.isEmpty()) continue
+            val landing = withContext(Dispatchers.Default) {
+                ChapterJump(index, Anchor()).prepareLanding(
+                    text,
+                    display = { ensureActive(); display(it) },
+                ) { paragraphs -> measure.measure(paragraphs) { ensureActive() } }
+            }
+            cachePrepared(near.id, PreparedLayout(LandingLayout(display, measure, true), landing))
+        }
+    }
     LaunchedEffect(autoSeconds, pager.settledPage, pages, chapter, pauseAuto, jumpToken) {
         if (autoSeconds <= 0 || pauseAuto || pages.isEmpty()) return@LaunchedEffect
         delay(autoSeconds * 1000L)
@@ -552,12 +647,26 @@ private fun ReaderContent(
     val weighted = if (book.finished) null else book.localProgress(chapter, offsets.localFraction(displayAnchor))
     val percent = weighted?.let { (it * 100 + .5f).toInt().coerceIn(0, 99) }
         ?: offsets.percent(chapter, chapterCount, displayAnchor, book.finished)
-    val pageLabel = when {
+    var showChapterWait by remember(loadAttempt) { mutableStateOf(false) }
+    LaunchedEffect(loadAttempt, body != null) {
+        // Cached jumps usually finish before the hint is needed. Do not delay the chapter itself.
+        if (request != null && body != null) {
+            delay(250)
+            showChapterWait = true
+        }
+    }
+    val headerLabel = when {
         loadError != null -> "加载失败"
         body == null -> "加载中"
+        showChapterWait -> "正在切章…"
         !paged -> "滚动阅读"
         pages.isEmpty() -> "排版中"
-        else -> "本章 ${currentPage + 1} / ${pages.size}"
+        else -> readerChapterProgress(chapter, chapterCount)
+    }
+    val footerLabel = if (paged && pages.isNotEmpty()) {
+        readerPageProgress(percent, currentPage, pages.size)
+    } else {
+        "$percent%"
     }
     fun slicesOf(page: Int): List<PageSlice> = if (paged) {
         pages.getOrNull(page).orEmpty()
@@ -598,6 +707,13 @@ private fun ReaderContent(
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
 
+    val pageTop = statusTop + (if (shortScreen) 42.dp else 48.dp)
+    val pageBottom = navBottom + (if (shortScreen) 41.dp else 48.dp)
+    val pageContentModifier = Modifier
+        .fillMaxSize()
+        .padding(horizontal = margin)
+        .padding(top = pageTop, bottom = pageBottom)
+
     Box(
         Modifier
             .fillMaxSize()
@@ -605,7 +721,7 @@ private fun ReaderContent(
             .focusRequester(focus)
             .focusable()
             .onPreviewKeyEvent { event ->
-                if (event.type != KeyEventType.KeyDown || sheet != null) return@onPreviewKeyEvent false
+                if (event.type != KeyEventType.KeyDown || sheet != null || loading) return@onPreviewKeyEvent false
                 when (event.key) {
                     Key.DirectionRight, Key.PageDown, Key.Spacebar -> if (chrome) false else { turn(1); true }
                     Key.DirectionLeft, Key.PageUp -> if (chrome) false else { turn(-1); true }
@@ -622,94 +738,115 @@ private fun ReaderContent(
         Box(
             Modifier
                 .fillMaxSize()
-                .padding(horizontal = margin)
-                .padding(top = statusTop + (if (shortScreen) 42.dp else 48.dp),
-                    bottom = navBottom + (if (shortScreen) 41.dp else 48.dp))
-                .onSizeChanged { viewport = it },
+                .onSizeChanged { size ->
+                    viewport = IntSize(
+                        (size.width - with(density) { (margin * 2).roundToPx() }).coerceAtLeast(0),
+                        (size.height - with(density) { (pageTop + pageBottom).roundToPx() }).coerceAtLeast(0),
+                    )
+                },
         ) {
             when {
-                loadError != null -> ReaderStateBlock(
-                    tones = tones,
-                    title = "这一章暂时还不能阅读",
-                    text = loadError.orEmpty(),
-                    note = if (book.metadataOnly && !meta.cached) "这本书只保存了书目与目录，没有可读正文。" else "可以重试、换源，或回到目录选择已有章节。",
-                    primary = "重试" to { reloadToken++; failed = null },
-                    secondary = listOf(
-                        "换源" to { sheet = ReaderSheet.Source },
-                        "目录" to { sheet = ReaderSheet.Toc },
-                        "返回" to onBack,
-                    ),
-                )
-                loading -> ReaderStateBlock(
-                    tones = tones,
-                    title = if (targetMeta.volume) "卷" else "正在载入这一章",
-                    text = targetMeta.title,
-                    note = "当前阅读位置会为你保留。",
-                    busy = true,
-                    primary = if (canCancelJump) "返回阅读" to { pending = null; autoSeconds = 0 } else null,
-                )
-                meta.volume -> Text(
-                    chapterTitle,
-                    color = tones.ink,
-                    fontSize = settings.fontSize.sp,
-                    modifier = Modifier.align(Alignment.Center).clickable { chrome = !chrome }.padding(32.dp),
-                )
-                !hasText -> ReaderStateBlock(
-                    tones = tones,
-                    title = "这一章还没有正文",
-                    text = chapterTitle,
-                    note = "目录里其他已保存的章节仍然可以阅读。",
-                    primary = "目录" to { sheet = ReaderSheet.Toc },
-                    secondary = listOf("换源" to { sheet = ReaderSheet.Source }, "返回" to onBack),
-                )
-                !paged -> ScrollReader(
-                    paragraphs = paragraphs,
-                    typesetter = typesetter,
-                    tones = tones,
-                    gapPx = gapPx,
-                    markColors = markColors,
-                    selection = selection,
-                    anchor = anchor,
-                    restoreToken = jumpToken,
-                    onAnchor = { next -> if (pending == null) anchor = next },
-                    onTap = { chrome = !chrome },
-                    onLongPress = ::startSelection,
-                    onDrag = ::dragSelection,
-                    onLongPressEnd = ::endSelection,
-                    onLongPressCancel = ::cancelSelection,
-                    description = chapterTitle,
-                    onContinue = if (chapter < book.chapters.lastIndex) {
-                        { moveChapter(1, allowFinish = true) }
-                    } else null,
-                )
-                pages.isEmpty() -> CircularProgressIndicator(Modifier.align(Alignment.Center).size(24.dp), color = tones.muted, strokeWidth = 1.7.dp)
+                loadError != null -> Box(pageContentModifier) {
+                    ReaderStateBlock(
+                        tones = tones,
+                        title = "这一章暂时还不能阅读",
+                        text = loadError.orEmpty(),
+                        note = if (book.metadataOnly && !meta.cached) "这本书只保存了书目与目录，没有可读正文。" else "可以重试、换源，或回到目录选择已有章节。",
+                        primary = "重试" to { reloadToken++; failed = null },
+                        secondary = listOf(
+                            "换源" to { sheet = ReaderSheet.Source },
+                            "目录" to { sheet = ReaderSheet.Toc },
+                            "返回" to onBack,
+                        ),
+                    )
+                }
+                // Waiting for a chapter jump must not replace an already visible page.
+                body == null -> Box(pageContentModifier) {
+                    ReaderStateBlock(
+                        tones = tones,
+                        title = if (targetMeta.volume) "卷" else "正在载入这一章",
+                        text = targetMeta.title,
+                        note = "当前阅读位置会为你保留。",
+                        busy = true,
+                    )
+                }
+                meta.volume -> Box(pageContentModifier) {
+                    Text(
+                        chapterTitle,
+                        color = tones.ink,
+                        fontSize = settings.fontSize.sp,
+                        modifier = Modifier.align(Alignment.Center).clickable(enabled = !loading) { chrome = !chrome }.padding(32.dp),
+                    )
+                }
+                !hasText -> Box(pageContentModifier) {
+                    ReaderStateBlock(
+                        tones = tones,
+                        title = "这一章还没有正文",
+                        text = chapterTitle,
+                        note = "目录里其他已保存的章节仍然可以阅读。",
+                        primary = "目录" to { sheet = ReaderSheet.Toc },
+                        secondary = listOf("换源" to { sheet = ReaderSheet.Source }, "返回" to onBack),
+                    )
+                }
+                !paged -> Box(pageContentModifier) {
+                    key(chapter, meta.id, jumpToken) {
+                        ScrollReader(
+                            paragraphs = paragraphs,
+                            typesetter = typesetter,
+                            tones = tones,
+                            gapPx = gapPx,
+                            markColors = markColors,
+                            selection = selection,
+                            anchor = anchor,
+                            interactive = !loading,
+                            onAnchor = { next -> if (pending == null) anchor = next },
+                            onMoving = { scrolling = it },
+                            onTap = { chrome = !chrome },
+                            onLongPress = ::startSelection,
+                            onDrag = ::dragSelection,
+                            onLongPressEnd = ::endSelection,
+                            onLongPressCancel = ::cancelSelection,
+                            description = chapterTitle,
+                            onContinue = if (chapter < book.chapters.lastIndex) {
+                                { moveChapter(1, allowFinish = true) }
+                            } else null,
+                        )
+                    }
+                }
+                pages.isEmpty() -> Box(pageContentModifier) {
+                    CircularProgressIndicator(Modifier.align(Alignment.Center).size(24.dp), color = tones.muted, strokeWidth = 1.7.dp)
+                }
                 else -> HorizontalPager(
                     state = pager,
                     modifier = Modifier.fillMaxSize().nestedScroll(edgeTurn),
+                    userScrollEnabled = !loading,
                 ) { page ->
                     val setter = typesetter
                     if (setter == null) return@HorizontalPager
-                    ReaderPageCanvas(
-                        placed = rememberPlaced(setter, pages.getOrNull(page).orEmpty(), gapPx, tones.ink),
-                        tones = tones,
-                        marks = markColors,
-                        selection = selection?.takeIf { it.page == page },
-                        description = "$chapterTitle，第 ${page + 1} 页，共 ${pages.size} 页。轻点中间显示工具，轻点左右翻页。",
-                        onTap = { fraction ->
-                            when {
-                                chrome -> chrome = false
-                                fraction < 0.22f -> turn(-1)
-                                fraction > 0.78f -> turn(1)
-                                else -> chrome = true
-                            }
-                        },
-                        onLongPress = { startSelection(page, it) },
-                        onDrag = { dragSelection(page, it) },
-                        onLongPressEnd = ::endSelection,
-                        onLongPressCancel = ::cancelSelection,
-                        // Canvas measures to zero without a size, so the page must fill its pager slot.
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    Box(pageContentModifier) {
+                        ReaderPageCanvas(
+                            placed = rememberPlaced(setter, pages.getOrNull(page).orEmpty(), gapPx, tones.ink),
+                            tones = tones,
+                            marks = markColors,
+                            selection = selection?.takeIf { it.page == page },
+                            description = "$chapterTitle，第 ${page + 1} 页，共 ${pages.size} 页。轻点中间显示工具，轻点左右翻页。",
+                            onTap = { fraction ->
+                                when {
+                                    chrome -> chrome = false
+                                    fraction < 0.22f -> turn(-1)
+                                    fraction > 0.78f -> turn(1)
+                                    else -> chrome = true
+                                }
+                            },
+                            onLongPress = { startSelection(page, it) },
+                            onDrag = { dragSelection(page, it) },
+                            onLongPressEnd = ::endSelection,
+                            onLongPressCancel = ::cancelSelection,
+                            // Canvas measures to zero without a size, so the page must fill its pager slot.
+                            modifier = Modifier.fillMaxSize(),
+                            interactive = !loading,
+                        )
+                    }
                 }
             }
         }
@@ -726,7 +863,7 @@ private fun ReaderContent(
             horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(
-                "${book.title} · $sourceName",
+                chapterTitle,
                 color = tones.muted,
                 fontSize = 11.sp,
                 lineHeight = 17.6.sp,
@@ -734,7 +871,7 @@ private fun ReaderContent(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            Text(pageLabel, color = tones.muted, fontSize = 11.sp, lineHeight = 17.6.sp, maxLines = 1)
+            Text(headerLabel, color = tones.muted, fontSize = 11.sp, lineHeight = 17.6.sp, maxLines = 1)
         }
         Row(
             Modifier
@@ -748,7 +885,7 @@ private fun ReaderContent(
             horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(
-                chapterTitle,
+                "${book.title} · $sourceName",
                 color = tones.muted,
                 fontSize = 11.sp,
                 lineHeight = 17.6.sp,
@@ -756,7 +893,7 @@ private fun ReaderContent(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            Text("$percent%", color = tones.muted, fontSize = 11.sp, lineHeight = 17.6.sp, maxLines = 1)
+            Text(footerLabel, color = tones.muted, fontSize = 11.sp, lineHeight = 17.6.sp, maxLines = 1)
         }
 
         if (selectedQuote.isNotEmpty()) {
@@ -877,6 +1014,7 @@ private fun ReaderContent(
             // Commit the verified local body directly. A second fetch could replace the checked text.
             if (jump.book.id == book.id && pending == null && !refreshing && sheet == ReaderSheet.Notes) {
                 cancelSelection()
+                pageCache.clear()
                 loaded = LoadedChapter(jump.book.chapters[jump.chapter].id, jump.body)
                 chapter = jump.chapter
                 anchor = Anchor(jump.paragraph, jump.offset)
@@ -921,6 +1059,7 @@ private fun ReaderContent(
             selection = null
             chapter = updated.chapterIndex.coerceIn(updated.chapters.indices)
             anchor = Anchor(updated.paragraphIndex, updated.characterOffset)
+            pageCache.clear()
             loaded = null
             pending = null
             failed = null
@@ -951,8 +1090,9 @@ private fun ScrollReader(
     markColors: Map<Int, List<MarkHighlight>>,
     selection: PageSelection?,
     anchor: Anchor,
-    restoreToken: Int,
+    interactive: Boolean,
     onAnchor: (Anchor) -> Unit,
+    onMoving: (Boolean) -> Unit,
     onTap: () -> Unit,
     onLongPress: (Int, Located) -> Unit,
     onDrag: (Int, Located) -> Unit,
@@ -966,13 +1106,17 @@ private fun ScrollReader(
     val slices = remember(paragraphs) { scrollSlices(paragraphs, indentOpening = true) }
     if (slices.isEmpty()) return
     val visible = remember(slices, setter) { mutableStateMapOf<Int, PlacedSlice>() }
-    val initial = remember(visible, restoreToken, gapPx) { anchor.clamped(paragraphs) }
+    val initial = remember(visible, gapPx) { anchor.clamped(paragraphs) }
     val first = remember(visible, initial) { itemOfAnchor(slices.size, initial) { slices[it] } }
     val state = rememberLazyListState(initialFirstVisibleItemIndex = first)
     val report by rememberUpdatedState(onAnchor)
+    val reportMovement by rememberUpdatedState(onMoving)
+    LaunchedEffect(state) {
+        snapshotFlow { state.isScrollInProgress }.collect { reportMovement(it) }
+    }
     fun gap(index: Int) = paragraphGap(index, slices[index].start, gapPx)
 
-    LaunchedEffect(visible, restoreToken, gapPx) {
+    LaunchedEffect(visible, gapPx) {
         val slice = slices[first]
         val shift = if (initial.offset <= slice.start) 0 else {
             val layout = visible[first]?.layout ?: withContext(Dispatchers.Default) {
@@ -992,7 +1136,7 @@ private fun ScrollReader(
             Anchor(item.slice.paragraphIndex, item.paragraphOffset(item.layout.getLineStart(line)))
         }.filterNotNull().drop(1).collect { report(it) }
     }
-    LazyColumn(state = state, modifier = Modifier.fillMaxSize()) {
+    LazyColumn(state = state, modifier = Modifier.fillMaxSize(), userScrollEnabled = interactive) {
         itemsIndexed(slices) { index, slice ->
             val placed = rememberPlaced(setter, listOf(slice), 0, tones.ink)
             val item = placed.single()
@@ -1011,6 +1155,7 @@ private fun ScrollReader(
                 onDrag = { located -> onDrag(slice.paragraphIndex, located) },
                 onLongPressEnd = onLongPressEnd,
                 onLongPressCancel = onLongPressCancel,
+                interactive = interactive,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = with(density) { gap(index).toDp() })
@@ -1021,6 +1166,7 @@ private fun ScrollReader(
             item("continue-next") {
                 TextButton(
                     onClick = onContinue,
+                    enabled = interactive,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 24.dp),
                 ) {
                     Text("继续阅读下一章", color = tones.muted, fontSize = 14.sp)
@@ -1227,7 +1373,7 @@ private fun SelectionAction(label: String, icon: ImageVector, tint: Color, onCli
     }
 }
 
-/** Loading, error and empty states. They never replace text that is already on screen. */
+/** Initial loading and recovery states for a chapter without visible text. */
 @Composable
 private fun ReaderStateBlock(
     tones: ReaderTones,

@@ -53,6 +53,14 @@ class ReaderCacheTest {
         assertTrue(stale is IllegalStateException)
     }
 
+    @Test fun aChapterOnlySourceChangeInvalidatesTheOldCacheDestination() {
+        val rebound = remote.copy(chapters = remote.chapters.mapIndexed { index, chapter ->
+            if (index == 5) chapter.copy(sourceId = "replacement") else chapter
+        })
+        assertTrue(!remote.sameChapter(rebound, 5))
+        assertTrue(remote.sameChapter(rebound, 6))
+    }
+
     @Test(expected = CancellationException::class)
     fun coroutineCancellationIsNotCountedAsAChapterFailure() = runTest {
         ChapterCache.download(remote, 5, 3, { LibraryFile(books = listOf(remote)) }, { true }, { false }, {}) {

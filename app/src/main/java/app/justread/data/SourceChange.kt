@@ -22,7 +22,16 @@ import java.util.TreeMap
 import java.util.concurrent.atomic.AtomicInteger
 
 internal enum class ChangeStatus { Skipped, Missing, Matched }
-internal data class Candidate(val source: BookSource, val book: Book, val words: Int = 0)
+
+/** 换源候选。words 仅对 [wordChapterId] 这一章有效；0 表示未测到（未测、超时或不适用），不是可展示的字数。 */
+internal data class Candidate(
+    val source: BookSource,
+    val book: Book,
+    /** 按 Unicode code point 计的非空白字符数；超时、未测或不适用时为 0。 */
+    val words: Int = 0,
+    /** words 所属的章节 id；只有 words > 0 时才写入，null 表示没有可信字数。 */
+    val wordChapterId: String? = null,
+)
 
 /** 正文校验前先检查目标章有没有可用地址，卷标题和未购章节都不能作为换源目标。 */
 internal fun ChapterMeta?.canLoadSourceChapter(): Boolean =
@@ -80,16 +89,18 @@ private class SourceScanCancelled(
  * 来源搜索按 [SOURCE_CHANGE_WORKERS] 并发执行，每完成一个来源就回报进度；候选随到随回传，
  * 因此 10k 级书源库不会因为某个站点挂起而停在第一个来源。
  * [skip] 用于续扫时跳过已完成的来源；[onSourceDone] 在每个来源完成后回报其 URL 和是否失败。
+ * [resetPosition] 为 true 时选 "book" 的测量起点，但还须 options.migrateReadingProgress 为 false 才从书首（卷首）测，否则仍按当前章；只影响字数排序，不改阅读进度。
  */
 internal suspend fun planSourceChanges(
     books: List<Book>, sources: List<BookSource>, options: ChangeSourceSettings,
     search: suspend (BookSource, String) -> List<SearchHit>, load: suspend (BookSource, SearchHit) -> Book,
     single: Boolean = false, keyword: String? = null,
-    measure: suspend (Book, BookSource, Book) -> Int = { _, _, _ -> 0 },
+    measure: suspend (BookSource, Book, Int) -> Int = { _, _, _ -> 0 },
     progress: (String) -> Unit = {},
     onPreview: (SourceChange) -> Unit = {},
     skip: Set<String> = emptySet(),
     onSourceDone: (String, Boolean) -> Unit = { _, _ -> },
+    resetPosition: Boolean = false,
 ): List<SourceChange> {
     val eligible = sources.filter { it.enabled && it.searchUrl.isNotBlank() && it.url !in skip }.distinctBy { it.url }
     val word = keyword?.trim()?.ifBlank { null }
@@ -98,6 +109,7 @@ internal suspend fun planSourceChanges(
         if (!book.remote && !single) return@mapIndexed SourceChange(book, emptyList())
         val title = book.title.matchKey()
         val author = book.author.matchKey()
+        val measureFrom = sourceChangeStart(book, if (resetPosition) "book" else "chapter", options)
         fun matches(name: String, by: String) = title.isNotBlank() && name.matchKey() == title &&
             (!options.checkAuthor || author.isEmpty() || by.matchKey().contains(author))
         val candidates = TreeMap<Int, Candidate>()
@@ -119,6 +131,7 @@ internal suspend fun planSourceChanges(
                             val i = next.getAndIncrement()
                             val source = eligible.getOrNull(i) ?: break
                             currentCoroutineContext().ensureActive()
+                            var matched: Candidate? = null
                             val outcome = try {
                                 withTimeout(SOURCE_CHANGE_SOURCE_TIMEOUT_MS) {
                                     val noMatch = SourceOutcome(i, null, false)
@@ -134,17 +147,22 @@ internal suspend fun planSourceChanges(
                                     val canMeasure = !loaded.metadataOnly && loaded.chapters.any { it.canLoadSourceChapter() }
                                     // 单书列表还展示仅有书目信息的候选。批量会直接选择目标，必须有可读章节。
                                     if (!single && !canMeasure) return@withTimeout noMatch
-                                    val words = if (single && canMeasure && options.sortByWordCount) {
-                                        try {
-                                            withTimeout(SOURCE_CHANGE_MEASURE_TIMEOUT_MS) { measure(book, source, loaded) }
-                                        } catch (_: TimeoutCancellationException) { 0 }
-                                        catch (e: CancellationException) { throw e }
-                                        catch (_: Exception) { 0 }
-                                    } else 0
-                                    SourceOutcome(i, Candidate(source, loaded, words), false)
+                                    val found = Candidate(source, loaded)
+                                    matched = found
+                                    if (!single || !canMeasure) return@withTimeout SourceOutcome(i, found, false)
+                                    val target = matchEdition(measureFrom, loaded).index
+                                    val chapter = loaded.chapters[target]
+                                    if (!chapter.canLoadSourceChapter()) return@withTimeout SourceOutcome(i, found, false)
+                                    // 字数与排序独立。测量耗尽时限时仍保留已解析的候选。
+                                    val words = try {
+                                        withTimeout(SOURCE_CHANGE_MEASURE_TIMEOUT_MS) { measure(source, loaded, target) }
+                                    } catch (_: TimeoutCancellationException) { 0 }
+                                    catch (e: CancellationException) { throw e }
+                                    catch (_: Exception) { 0 }
+                                    SourceOutcome(i, found.copy(words = words, wordChapterId = chapter.id.takeIf { words > 0 }), false)
                                 }
                             } catch (_: TimeoutCancellationException) {
-                                SourceOutcome(i, null, true)
+                                SourceOutcome(i, matched, failed = matched == null)
                             } catch (cancelled: CancellationException) {
                                 if (!currentCoroutineContext().isActive) throw cancelled
                                 throw SourceScanCancelled(cancelled)

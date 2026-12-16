@@ -3,6 +3,12 @@ package app.justread.ui
 import androidx.activity.compose.LocalActivity
 import android.net.Uri
 import android.os.Build
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.WindowInsets
@@ -53,6 +59,9 @@ import app.justread.ui.screens.SourcePage
 import app.justread.ui.theme.JustReadTheme
 import app.justread.ui.theme.LocalNarrowLayout
 import app.justread.ui.theme.NarrowBreakpoint
+
+private const val ReaderReturnDurationMs = 200
+private const val ReaderReturnFadeMs = 140
 
 /** 书架与发现共用搜索页，启动只读取当前用户的书库。阅读页的系统栏图标与保存的纸色配对。 */
 @Composable
@@ -115,8 +124,44 @@ fun JustReadRoot(model: LibraryViewModel) {
                     }
                 } else {
                     var remote by remember { mutableStateOf<RemoteBook?>(null) }
-                    NavHost(navController = nav, startDestination = "shell") {
-                        composable("shell") {
+                    NavHost(
+                        navController = nav,
+                        startDestination = "shell",
+                        predictivePopEnterTransition = { _ ->
+                            if (initialState.destination.route?.startsWith("reader/") == true) {
+                                slideIntoContainer(
+                                    AnimatedContentTransitionScope.SlideDirection.End,
+                                    tween(ReaderReturnDurationMs),
+                                ) + fadeIn(tween(ReaderReturnFadeMs))
+                            } else {
+                                // 其他页面沿用 NavHost 的默认预测返回入场。
+                                fadeIn(spring(stiffness = 1600f))
+                            }
+                        },
+                        predictivePopExitTransition = { _ ->
+                            if (initialState.destination.route?.startsWith("reader/") == true) {
+                                slideOutOfContainer(
+                                    AnimatedContentTransitionScope.SlideDirection.End,
+                                    tween(ReaderReturnDurationMs),
+                                ) + fadeOut(tween(ReaderReturnFadeMs))
+                            } else {
+                                // 其他页面沿用 NavHost 的默认预测返回退场。
+                                scaleOut(targetScale = 0.7f)
+                            }
+                        },
+                    ) {
+                        composable("shell",
+                            exitTransition = {
+                                if (targetState.destination.route?.startsWith("reader/") == true) {
+                                    slideOutOfContainer(AnimatedContentTransitionScope.SlideDirection.Start, tween(320)) + fadeOut(tween(220))
+                                } else fadeOut(tween(700))
+                            },
+                            popEnterTransition = {
+                                if (initialState.destination.route?.startsWith("reader/") == true) {
+                                    slideIntoContainer(AnimatedContentTransitionScope.SlideDirection.End, tween(ReaderReturnDurationMs)) + fadeIn(tween(ReaderReturnFadeMs))
+                                } else fadeIn(tween(700))
+                            },
+                        ) {
                             ShellScreen(model,
                                 onImport = { nav.navigate("import") },
                                 onSources = { nav.navigate("sources") },
@@ -148,7 +193,20 @@ fun JustReadRoot(model: LibraryViewModel) {
                             navArgument("chapter") { type = NavType.IntType },
                             navArgument("paragraph") { type = NavType.IntType },
                             navArgument("offset") { type = NavType.IntType },
-                        )) { entry ->
+                        ),
+                            enterTransition = {
+                                slideIntoContainer(AnimatedContentTransitionScope.SlideDirection.Start, tween(320)) + fadeIn(tween(220))
+                            },
+                            exitTransition = {
+                                slideOutOfContainer(AnimatedContentTransitionScope.SlideDirection.Start, tween(320)) + fadeOut(tween(220))
+                            },
+                            popEnterTransition = {
+                                slideIntoContainer(AnimatedContentTransitionScope.SlideDirection.End, tween(320)) + fadeIn(tween(220))
+                            },
+                            popExitTransition = {
+                                slideOutOfContainer(AnimatedContentTransitionScope.SlideDirection.End, tween(ReaderReturnDurationMs)) + fadeOut(tween(ReaderReturnFadeMs))
+                            },
+                        ) { entry ->
                             ReaderScreen(model,
                                 bookId = entry.arguments?.getString("bookId").orEmpty(),
                                 initialChapter = entry.arguments?.getInt("chapter") ?: -1,

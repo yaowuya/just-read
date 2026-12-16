@@ -11,7 +11,7 @@ internal fun Book.sameChapter(other: Book?, index: Int): Boolean {
     val expected = chapters.getOrNull(index) ?: return false
     val current = other?.chapters?.getOrNull(index) ?: return false
     return id == other.id && sourceId == other.sourceId && url == other.url && archiveKey == other.archiveKey &&
-        expected.id == current.id && expected.url == current.url
+        expected.id == current.id && expected.url == current.url && expected.sourceId == current.sourceId
 }
 
 internal data class CacheProgress(
@@ -37,7 +37,7 @@ internal object ChapterCache {
     /** Stop only unscheduled chapters. A completed download remains available even if the next fails. */
     suspend fun download(
         expected: Book, start: Int, count: Int,
-        library: () -> LibraryFile, unmetered: () -> Boolean, stopped: () -> Boolean,
+        library: () -> LibraryFile, wifiConnected: () -> Boolean, stopped: () -> Boolean,
         report: (CacheProgress) -> Unit, fetch: suspend (Int) -> Boolean,
     ) {
         require(available(expected) && start in expected.chapters.indices && count in 1..(expected.chapters.size - start))
@@ -55,7 +55,7 @@ internal object ChapterCache {
                 !eligible(chapter) -> progress.copy(skipped = progress.skipped + 1)
                 chapter.cached -> progress.copy(cached = progress.cached + 1)
                 else -> {
-                    check(!library().settings.wifiOnlyDownloads || unmetered()) { WIFI }
+                    check(!library().settings.wifiOnlyDownloads || wifiConnected()) { WIFI }
                     val saved = try {
                         fetch(index)
                     } catch (cancelled: CancellationException) {
@@ -64,7 +64,7 @@ internal object ChapterCache {
                     bound(index)
                     if (saved) progress.copy(downloaded = progress.downloaded + 1)
                     else {
-                        check(!library().settings.wifiOnlyDownloads || unmetered()) { WIFI }
+                        check(!library().settings.wifiOnlyDownloads || wifiConnected()) { WIFI }
                         progress.copy(failed = progress.failed + 1)
                     }
                 }

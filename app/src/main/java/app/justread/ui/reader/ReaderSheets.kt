@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -171,7 +170,14 @@ internal fun ReaderSheets(
 ) = ReaderSheetTheme(tones.key) {
     when (sheet) {
         null -> Unit
-        ReaderSheet.Toc -> TocSheet(model, book, chapter, settings, onJump = { onJump(it, Anchor(0, 0), null) }, onClose)
+        ReaderSheet.Toc -> BookDirectory(
+            model = model,
+            file = file,
+            book = book,
+            currentChapter = chapter,
+            onSelect = { index, at -> onJump(index, at, null) },
+            onClose = onClose,
+        )
         ReaderSheet.Notes -> NotesSheet(
             model = model,
             file = file,
@@ -408,110 +414,6 @@ private fun RecoveryDialog(
         },
         confirmButton = {},
     )
-}
-
-// --- table of contents ---------------------------------------------------
-
-@Composable
-private fun TocSheet(
-    model: LibraryViewModel,
-    book: Book,
-    chapter: Int,
-    settings: ReaderSettings,
-    onJump: (Int) -> Unit,
-    onClose: () -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    val rowShape = RoundedCornerShape(FieldRadius)
-    var query by remember { mutableStateOf("") }
-    val descending = settings.tocDescending
-    val rows = remember(book.chapters, query, descending) {
-        val needle = query.trim()
-        val filtered = book.chapters.withIndex().filter { needle.isEmpty() || it.value.title.contains(needle, ignoreCase = true) }
-        if (descending) filtered.reversed() else filtered
-    }
-    val total = maxOf(book.chapters.size, book.tocCount)
-    val saved = book.chapters.count { it.cached }
-    val listState = rememberLazyListState(initialFirstVisibleItemIndex = rows.indexOfFirst { it.index == chapter }.coerceAtLeast(0))
-    ReaderSheetFrame("目录", onClose) {
-        Column(Modifier.padding(bottom = 8.dp)) {
-            Text(book.title, fontSize = 18.sp, fontWeight = FontWeight(650))
-            Spacer(Modifier.height(6.dp))
-            Text("$total 项目录 · 已保存 $saved 章正文", color = colors.onSurfaceVariant, fontSize = 12.sp)
-        }
-        if (book.chapters.size < total) {
-            Text("当前版本有 ${book.chapters.size} 项目录，阅读进度仍按原版 $total 项计算。", color = colors.onSurfaceVariant, fontSize = 12.sp, lineHeight = 20.sp)
-            Spacer(Modifier.height(8.dp))
-        }
-        OutlinedTextField(
-            value = query,
-            onValueChange = { query = it },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            placeholder = { Text("搜索章节") },
-            leadingIcon = { Icon(Icons.Outlined.Search, null, tint = colors.onSurfaceVariant) },
-            shape = readerControlShape,
-            colors = fieldColors(),
-        )
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text(if (query.isBlank()) "${rows.size} 章" else "找到 ${rows.size} 章", color = colors.onSurfaceVariant, fontSize = 12.sp)
-            TextButton(onClick = { model.updateSettings(settings.copy(tocDescending = !descending)) }) {
-                Text(if (descending) "倒序" else "正序", fontSize = 13.sp)
-            }
-        }
-        if (rows.isEmpty()) {
-            Text("没有找到这一章", fontSize = 15.sp, modifier = Modifier.padding(vertical = 24.dp))
-            Text("换一个短一点的关键词试试。", color = colors.onSurfaceVariant, fontSize = 13.sp)
-        } else {
-            LazyColumn(state = listState, modifier = Modifier.heightIn(max = 520.dp)) {
-                items(rows, key = { it.index }) { row ->
-                    val item = row.value
-                    val current = row.index == chapter
-                    val decoration = if (current) {
-                        Modifier.background(colors.secondaryContainer)
-                            .border(1.dp, colors.primary.copy(alpha = 0.22f).compositeOver(colors.outlineVariant), rowShape)
-                            .drawBehind { drawRect(colors.primary, size = Size(3.dp.toPx(), size.height)) }
-                    } else Modifier
-                    val titleColor = if (current) colors.primary else colors.onSurface
-                    val detailColor = if (current) colors.primary else colors.onSurfaceVariant
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 68.dp)
-                            .clip(rowShape)
-                            .then(decoration)
-                            .selectable(selected = current, role = Role.Button, onClick = { onJump(row.index) })
-                            .padding(horizontal = 10.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text((row.index + 1).toString().padStart(2, '0'), color = detailColor, fontSize = 12.sp, modifier = Modifier.width(36.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                item.title.ifBlank { "第 ${row.index + 1} 章" },
-                                color = titleColor,
-                                fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal,
-                                fontSize = 14.sp,
-                                lineHeight = 23.sp,
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                when {
-                                    item.volume -> "卷"
-                                    item.locked -> "付费章节，不会购买或解锁"
-                                    item.cached -> "已保存正文"
-                                    else -> "尚未保存正文"
-                                },
-                                color = detailColor,
-                                fontSize = 11.sp,
-                            )
-                        }
-                        if (current) Icon(Icons.Outlined.Check, "当前章节", tint = colors.primary, modifier = Modifier.size(17.dp))
-                    }
-                    if (!current) HorizontalDivider(color = colors.outlineVariant)
-                }
-            }
-        }
-    }
 }
 
 // --- notes, bookmarks and marks ------------------------------------------

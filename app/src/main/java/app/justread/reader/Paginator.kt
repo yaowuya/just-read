@@ -44,7 +44,23 @@ internal data class ChapterJump(val chapter: Int, val anchor: Anchor, val toEnd:
         }
         return Anchor(index, text.safeOffset(offset))
     }
+
+    /** Bind the anchor to the same cleaned paragraphs that will be displayed and measured. */
+    fun prepareLanding(
+        raw: List<String>,
+        display: (String) -> String,
+        measure: (List<String>) -> List<List<PageSlice>>,
+    ): ChapterLanding {
+        val paragraphs = raw.map(display)
+        return ChapterLanding(paragraphs, resolve(paragraphs), measure(paragraphs))
+    }
 }
+
+internal data class ChapterLanding(
+    val paragraphs: List<String>,
+    val anchor: Anchor,
+    val pages: List<List<PageSlice>>,
+)
 
 private fun String.safeOffset(offset: Int): Int {
     val at = offset.coerceIn(0, length)

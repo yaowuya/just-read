@@ -24,6 +24,7 @@ import app.justread.source.HealthVerdict
 import app.justread.source.RuleEngine
 import app.justread.source.RuleSession
 import app.justread.source.SourceHealth
+import app.justread.reader.sameChapter
 import app.justread.reader.textLength
 import app.justread.reader.localFraction
 import kotlinx.coroutines.CancellationException
@@ -200,21 +201,34 @@ class LibraryRepository(
     suspend fun refreshChapter(bookId: String, index: Int): List<String> =
         loadChapter(bookId, index, userInitiated = true, refresh = true)
 
-    private suspend fun loadChapter(bookId: String, index: Int, userInitiated: Boolean, refresh: Boolean): List<String> =
+    /** 后台窗口和批量缓存按原目录绑定请求，等待章节锁时发生换源也不会读取新目录的同一序号。 */
+    internal suspend fun cacheChapter(expected: Book, index: Int, source: BookSource): List<String> =
+        loadChapter(expected.id, index, userInitiated = false, refresh = false, expected = expected, expectedSource = source)
+
+    private suspend fun loadChapter(
+        bookId: String, index: Int, userInitiated: Boolean, refresh: Boolean,
+        expected: Book? = null, expectedSource: BookSource? = null,
+    ): List<String> =
         withContext(Dispatchers.IO) {
             val lock = chapterLoads[(bookId.hashCode() * 31 + index).mod(chapterLoads.size)]
             lock.withLock {
                 val file = _state.value.file
                 val book = file.books.find { it.id == bookId } ?: error("找不到这本书。")
+                check(expected == null || expected.sameChapter(book, index) && expected.chapters.size == book.chapters.size) {
+                    "书籍来源或目录已变化。"
+                }
                 val chapter = book.chapters.getOrNull(index) ?: error("没有这一章。")
                 if (chapter.volume && chapter.url == null) return@withLock listOf(chapter.title)
                 val sourceId = chapter.sourceId ?: book.sourceId
                 val cached = if (chapter.cached) readParagraphs(bookId, chapter.id) else emptyList()
                 if (cached.isNotEmpty() && (!refresh || sourceId == null)) return@withLock cached
-                if (!userInitiated && file.settings.wifiOnlyDownloads && !unmetered()) return@withLock emptyList()
+                if (!userInitiated && file.settings.wifiOnlyDownloads && !wifiConnected()) return@withLock emptyList()
                 if (sourceId == null) error("这一章只收录了目录，本机没有正文。")
                 val source = file.sources.find { it.url == sourceId && it.enabled }
                     ?: error("当前书源已停用或移除，可以换源或继续读已缓存正文。")
+                check(expectedSource == null || expectedSource.url == source.url && expectedSource.rawJson == source.rawJson) {
+                    "书源规则已变化。"
+                }
                 val bookSource = chapter.sourceId == null
                 val fetched = queries.content(
                     source,
@@ -225,11 +239,9 @@ class LibraryRepository(
                 edit { latest ->
                     val current = latest.books.find { it.id == bookId }
                         ?: error("目录已经变化，本次加载已取消。")
-                    val currentChapter = current.chapters.getOrNull(index)
-                    if (current.sourceId != book.sourceId || currentChapter?.id != chapter.id ||
-                        currentChapter.url != chapter.url || currentChapter.sourceId != chapter.sourceId
-                    ) {
-                        error("目录已经变化，本次加载已取消。")
+                    check(book.sameChapter(current, index)) { "目录已经变化，本次加载已取消。" }
+                    check(latest.sources.any { it.url == source.url && it.enabled && it.rawJson == source.rawJson }) {
+                        "书源规则已变化，本次加载已取消。"
                     }
                     writeParagraphs(bookId, chapter.id, fetched.paragraphs)
                     latest.copy(books = latest.books.map { saved ->
@@ -560,12 +572,17 @@ class LibraryRepository(
         next to added
     }
 
-    fun unmetered(): Boolean {
+    /**
+     * “仅 Wi-Fi 下载”的门禁：只认没有 VPN、没有蜂窝的 Wi-Fi 传输。
+     * VPN 会把流量转走，不能当作省流量的 Wi-Fi；以太网也不算 Wi-Fi。
+     * 没有活动网络或网络能力不可用时返回 false。
+     */
+    fun wifiConnected(): Boolean {
         val manager = connectivity ?: return false
         val network = manager.activeNetwork ?: return false
         val caps = manager.getNetworkCapabilities(network) ?: return false
-        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
     }
 
     internal suspend fun addMark(target: MarkTarget, color: String, note: String) = edit { file ->
@@ -603,12 +620,14 @@ class LibraryRepository(
 
     internal suspend fun setChangeSettings(options: app.justread.domain.ChangeSourceSettings) = edit { it.copy(changeSource = options) }
 
+    /** 预览换源候选。[resetPosition] 为 true 时按整本换源口径取字数起点：还须 options.migrateReadingProgress 为 false 才从书首（卷首）测，否则按当前章；只影响字数排序，不写阅读位置。 */
     internal suspend fun previewChanges(
         ids: List<String>, selected: Set<String>, options: app.justread.domain.ChangeSourceSettings,
         single: Boolean, keyword: String?, progress: (String) -> Unit,
         onPreview: (SourceChange) -> Unit = {},
         skip: Set<String> = emptySet(),
         onSourceDone: (String, Boolean) -> Unit = { _, _ -> },
+        resetPosition: Boolean = false,
     ): List<SourceChange> {
         val file = _state.value.file
         val byId = file.books.associateBy { it.id }
@@ -617,18 +636,14 @@ class LibraryRepository(
         return planSourceChanges(books, sources, options,
             search = { source, title -> queries.search(source, title, 1) },
             load = { source, hit -> queries.catalog(source, hit, clock(), allowMetadataOnly = single) },
-            single = single, keyword = keyword,
-            measure = { current, source, candidate ->
-                val index = matchEdition(current, candidate).index
+            single = single, keyword = keyword, resetPosition = resetPosition,
+            measure = { source, candidate, index ->
                 val chapter = candidate.chapters[index]
-                if (chapter.canLoadSourceChapter()) {
-                    queries.content(
-                        source,
-                        chapter,
-                        candidate.chapters.getOrNull(index + 1)?.url,
-                        candidate.sourceVariables,
-                    ).paragraphs.sumOf { it.length }
-                } else 0
+                queries.content(
+                    source, chapter, candidate.chapters.getOrNull(index + 1)?.url, candidate.sourceVariables,
+                ).paragraphs.sumOf { paragraph ->
+                    paragraph.codePoints().filter { !Character.isWhitespace(it) && !Character.isSpaceChar(it) }.count().toInt()
+                }
             }, progress = progress, onPreview = onPreview, skip = skip, onSourceDone = onSourceDone)
     }
 

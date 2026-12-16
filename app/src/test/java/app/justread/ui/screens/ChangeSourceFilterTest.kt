@@ -18,6 +18,8 @@ class ChangeSourceFilterTest {
         author: String = "作者",
         chapter: String = "第一章 开始",
         latest: String = "第二章 继续",
+        chapterCount: Int = 1,
+        wordCount: String = "",
     ): CandidateView {
         val source = BookSource(url = "https://$sourceName.test", name = sourceName, rawJson = "{}")
         val book = Book(
@@ -25,7 +27,11 @@ class ChangeSourceFilterTest {
             title = "测试书",
             author = author,
             latestChapter = latest,
-            chapters = listOf(ChapterMeta(id = "1", title = chapter)),
+            wordCount = wordCount,
+            chapters = List(chapterCount) { index ->
+                ChapterMeta(id = "$index", title = if (index == 0) chapter else "第 ${index + 1} 章")
+            },
+            tocCount = chapterCount,
         )
         return CandidateView(
             row = Candidate(source, book, words),
@@ -89,6 +95,18 @@ class ChangeSourceFilterTest {
             sourceOrder = orderOf(alpha, beta, gamma),
         )
         assertEquals(listOf("Beta", "Gamma", "Alpha"), ordered.map { it.row.source.name })
+    }
+
+    @Test
+    fun turningOffWordSortingKeepsSourceOrderWithinTheSameMatchTier() {
+        val first = candidate("Short", words = 12, confident = true)
+        val second = candidate("Long", words = 300, confident = true)
+        val ordered = orderedCandidates(
+            listOf(first, second), SourceSort.Match,
+            readableOnly = false, confidentOnly = false, scopeUrls = null, needle = "",
+            sourceOrder = orderOf(first, second), matchWordTiebreak = false,
+        )
+        assertEquals(listOf(first, second), ordered)
     }
 
     @Test
@@ -160,6 +178,24 @@ class ChangeSourceFilterTest {
         assertTrue(names("鲁迅").isEmpty())
         assertEquals(listOf("Alpha"), names("楔子"))
         assertEquals(listOf("Alpha"), names("第三章"))
+    }
+
+    @Test
+    fun candidateRowLabelsShowChapterProgressWordsAndLatest() {
+        val view = candidate(
+            "Alpha", words = 4990, author = "白刃斩春风", chapter = "第1章 戏鬼神",
+            latest = "第271章 皮嫁骨，我孕我（四）", chapterCount = 274,
+        )
+        assertEquals("章节：第 1/274 章 · 第1章 戏鬼神", candidateChapterLabel(view))
+        assertEquals("本章字数：4,990", candidateWordLabel(view))
+        assertEquals("最新：第271章 皮嫁骨，我孕我（四）", candidateLatestLabel(view))
+
+        val fallback = candidate("Beta", words = 0, chapterCount = 10, wordCount = "3K")
+        assertEquals("全书字数：3K", candidateWordLabel(fallback))
+        assertEquals("全书字数：6,359,232", candidateWordLabel(candidate("Gamma", words = 0, wordCount = "6359232")))
+        assertEquals("本章字数：暂未获取", candidateWordLabel(candidate("Delta", words = 0, wordCount = "4.0分")))
+        assertEquals("本章字数：暂未获取", candidateWordLabel(candidate("Epsilon", words = 0)))
+        assertEquals("最新：暂无", candidateLatestLabel(fallback.copy(row = fallback.row.copy(book = fallback.row.book.copy(latestChapter = "")))))
     }
 
     @Test

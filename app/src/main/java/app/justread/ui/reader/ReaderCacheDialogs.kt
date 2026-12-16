@@ -79,17 +79,17 @@ internal fun CacheRangeDialog(model: LibraryViewModel, book: Book, chapter: Int,
         title = { Text("缓存章节") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("从当前第 ${chapter + 1} 章起，剩余 $remaining 章。跳过已有缓存、付费章节和分卷。")
+                Text("从当前位置起缓存 10、20、50 或全部剩余章节；已缓存的会跳过。当前从第 ${chapter + 1} 章起，剩余 $remaining 章。")
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ChapterCache.choices(remaining).forEach { size ->
                         FilterChip(
                             selected = count == size, enabled = !running,
                             onClick = { count = size; progress = null; result = "" },
-                            label = { Text(if (size == remaining) "全部剩余" else "$size 章") },
+                            label = { Text(if (size == remaining) "全部章节" else "$size 章") },
                         )
                     }
                 }
-                Text("确认后顺序下载，停止只影响还未开始的章节。")
+                Text("仅在你确认后顺序获取；停止只影响尚未开始的章节。")
                 progress?.let { p ->
                     LinearProgressIndicator(progress = { p.completed.toFloat() / p.total }, modifier = Modifier.fillMaxWidth(), color = colors.primary)
                     Text("${p.completed} / ${p.total} 章 · 新增 ${p.downloaded} · 已缓存 ${p.cached}\n跳过 ${p.skipped} · 失败 ${p.failed}")
@@ -99,7 +99,9 @@ internal fun CacheRangeDialog(model: LibraryViewModel, book: Book, chapter: Int,
         },
         confirmButton = {
             if (running) TextButton(enabled = !stopping, onClick = { stopping = true }) {
-                Text(if (stopping) "正在停止…" else "停止缓存")
+                Text(if (stopping) "等待当前章节完成…" else "停止后续章节")
+            } else if ((progress?.failed ?: 0) > 0) {
+                TextButton(enabled = count > 0, onClick = ::start) { Text("重试未缓存章节") }
             } else TextButton(enabled = count > 0, onClick = ::start) { Text("开始缓存") }
         },
         dismissButton = { if (!running) TextButton(onClick = close) { Text("关闭", color = colors.onSurfaceVariant) } },
