@@ -4,47 +4,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目与规范
 
-只看书是单模块 `:app` 的原生 Android 阅读器（Kotlin、Jetpack Compose、Material 3）。它用本机书库和用户导入的书源，不需要 Flutter、网页运行时或自建后端。[README](README.md) 说明使用路径、兼容范围和构建前提；[移植与架构](docs/port/implementation.md) 记录跨模块取舍。
+只看书是单模块 `:app` 的原生 Android 阅读器（Kotlin、Jetpack Compose、Material 3）。它用本机书库和用户导入的书源，不需要 Flutter、网页运行时或自建后端。[README](README.md) 说明功能与上手路径；[移植与架构](docs/port/implementation.md) 记录跨模块取舍。
 
 - **修改 `app/`**：按 [项目代码规范](fp-docs/settings/code-standards.md) 的适用范围检查。运行 FeaturePilot 工作流时从 [清单](fp-docs/manifest.md) 定位相关配置。
-- **界面**：按 README 指向的当前方案 B 设计和 [原生客户端设置](fp-docs/settings/frontend.md) 做设备验证。`docs/zhikanshu-plan-b/` 是可能含书源配置的本地对照稿，不是构建输入；`artifacts/` 是本机交付物。
+- **界面**：按 [方案 B 设计对照](docs/port/design-comparison.md) 和 [原生客户端设置](fp-docs/settings/frontend.md) 做设备验证。`docs/zhikanshu-plan-b/` 是设计对照稿，不是构建输入；`artifacts/` 是本机交付物。
 - **代码定位**：有 `.codegraph/` 时先用 `codegraph_explore` 看符号和调用链；无索引时直接查源码。仓库不要求建立索引才能构建。
 
 ## 构建与验证
 
-使用 JDK 17、Android SDK Platform 37、Build Tools 36.0.0。通过 `ANDROID_HOME` 或本机 `local.properties` 指定 SDK。以下命令从仓库根目录运行；Git Bash、Linux 和 macOS 用 `./gradlew` 替代 `.\gradlew.bat`。首次构建需要下载依赖，缓存齐全后可加 `--offline`。
-
-构建 Debug APK：
-
-```powershell
-.\gradlew.bat :app:assembleDebug
-```
-
-运行全部 JVM 单元测试：
-
-```powershell
-.\gradlew.bat :app:testDebugUnitTest
-```
-
-只运行一个测试方法（筛选整个类时去掉最后的方法名）：
-
-```powershell
-.\gradlew.bat :app:testDebugUnitTest --tests "app.justread.data.LibraryStoreTest.failedRuleWritePreservesLastCommittedState"
-```
-
-检查 Release Lint 并构建 Release APK：
-
-```powershell
-.\gradlew.bat :app:lintRelease :app:assembleRelease
-```
-
-Debug APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。将 `$serial` 设为选定 Android 设备或 MuMu 实例的序列号，安装后从设备桌面启动：
-
-```powershell
-adb -s $serial install -r app/build/outputs/apk/debug/app-debug.apk
-```
-
-Debug（`com.yaowuya.justread.debug`）与 Release（`com.yaowuya.justread`）的数据互相隔离。Release APK 在 `app/build/outputs/apk/release/app-release.apk`，默认用调试证书签名，仅供试装。空库测试使用独立的干净应用数据；升级测试保留原数据并使用同包名、同签名的 APK。`app/src/test/` 是本地 JUnit 套件，不能代替原生界面验证。
+**构建、测试、安装或签名发布**：按[开发与构建](docs/development.md)选择命令和设备。在独立环境检查空书架；验证覆盖升级时用同包名和同签名，保留现有数据。JVM 测试不能代替原生界面验证。
 
 ## 关键调用链
 

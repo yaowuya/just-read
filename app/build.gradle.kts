@@ -1,3 +1,5 @@
+import javax.inject.Inject
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -12,8 +14,8 @@ android {
         applicationId = "com.yaowuya.justread"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.2.2"
+        versionCode = 5
+        versionName = "0.3.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -43,6 +45,35 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+}
+
+/** 从仓库根目录同步许可原文，让单独下载的 APK 也包含版权及第三方声明。 */
+abstract class StageNotices : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract val notices: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @get:Inject
+    abstract val files: FileSystemOperations
+
+    /** 按文件原名复制，不改写许可证正文。 */
+    @TaskAction
+    fun stage() {
+        files.sync {
+            from(notices)
+            into(outputDir)
+        }
+    }
+}
+
+androidComponents.onVariants { variant ->
+    val stage = tasks.register<StageNotices>("stage${variant.name.replaceFirstChar(Char::uppercaseChar)}Notices") {
+        notices.from(rootProject.files("LICENSE", "THIRD_PARTY_NOTICES.md"))
+    }
+    variant.sources.assets?.addGeneratedSourceDirectory(stage, StageNotices::outputDir)
 }
 
 kotlin {

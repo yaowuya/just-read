@@ -3,3 +3,9 @@
 *.jar binary
 *.otf binary
 *.ttf binary
+
+# The design prototype includes third-party source metadata and is not a build input.
+/docs/zhikanshu-plan-b export-ignore
+
+# Preserve the exact upstream Rhino legal texts, including their whitespace.
+/app/src/main/assets/licenses/rhino/*.txt -text -whitespace
