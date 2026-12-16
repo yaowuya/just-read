@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 前景是整幅 108dp 画布图：品牌方图占画布 70/108 并居中，四周用方图边缘像素延伸。
+         方图满幅不透明，直接铺满会被启动器蒙版裁掉纸页两端，所以保留四周空间。 -->
+    <background android:drawable="@color/brand" />
+    <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+    <monochrome android:drawable="@drawable/ic_launcher_fg" />
+</adaptive-icon>

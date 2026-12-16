@@ -1,0 +1,326 @@
+[
+  {
+    "id": "pause",
+    "label": "暂停",
+    "category": "阅读",
+    "file": "pause.svg"
+  },
+  {
+    "id": "pin",
+    "label": "置顶",
+    "category": "管理",
+    "file": "pin.svg"
+  },
+  {
+    "id": "book",
+    "label": "阅读",
+    "category": "阅读",
+    "file": "book.svg"
+  },
+  {
+    "id": "search",
+    "label": "搜索",
+    "category": "操作",
+    "file": "search.svg"
+  },
+  {
+    "id": "plus",
+    "label": "添加",
+    "category": "操作",
+    "file": "plus.svg"
+  },
+  {
+    "id": "more",
+    "label": "更多",
+    "category": "操作",
+    "file": "more.svg"
+  },
+  {
+    "id": "back",
+    "label": "返回",
+    "category": "导航",
+    "file": "back.svg"
+  },
+  {
+    "id": "close",
+    "label": "关闭",
+    "category": "操作",
+    "file": "close.svg"
+  },
+  {
+    "id": "chevron",
+    "label": "进入",
+    "category": "导航",
+    "file": "chevron.svg"
+  },
+  {
+    "id": "chevronLeft",
+    "label": "上一页",
+    "category": "导航",
+    "file": "chevronLeft.svg"
+  },
+  {
+    "id": "chevronRight",
+    "label": "下一页",
+    "category": "导航",
+    "file": "chevronRight.svg"
+  },
+  {
+    "id": "grid",
+    "label": "网格视图",
+    "category": "管理",
+    "file": "grid.svg"
+  },
+  {
+    "id": "list",
+    "label": "列表与目录",
+    "category": "导航",
+    "file": "list.svg"
+  },
+  {
+    "id": "folder",
+    "label": "分组",
+    "category": "管理",
+    "file": "folder.svg"
+  },
+  {
+    "id": "check",
+    "label": "完成",
+    "category": "状态",
+    "file": "check.svg"
+  },
+  {
+    "id": "checkCircle",
+    "label": "已完成",
+    "category": "状态",
+    "file": "checkCircle.svg"
+  },
+  {
+    "id": "bookmark",
+    "label": "书签",
+    "category": "阅读",
+    "file": "bookmark.svg"
+  },
+  {
+    "id": "settings",
+    "label": "设置",
+    "category": "操作",
+    "file": "settings.svg"
+  },
+  {
+    "id": "sun",
+    "label": "日间",
+    "category": "阅读",
+    "file": "sun.svg"
+  },
+  {
+    "id": "moon",
+    "label": "夜间",
+    "category": "阅读",
+    "file": "moon.svg"
+  },
+  {
+    "id": "upload",
+    "label": "导入",
+    "category": "操作",
+    "file": "upload.svg"
+  },
+  {
+    "id": "download",
+    "label": "导出",
+    "category": "操作",
+    "file": "download.svg"
+  },
+  {
+    "id": "file",
+    "label": "文件",
+    "category": "管理",
+    "file": "file.svg"
+  },
+  {
+    "id": "refresh",
+    "label": "刷新",
+    "category": "操作",
+    "file": "refresh.svg"
+  },
+  {
+    "id": "trash",
+    "label": "删除",
+    "category": "管理",
+    "file": "trash.svg"
+  },
+  {
+    "id": "edit",
+    "label": "编辑",
+    "category": "操作",
+    "file": "edit.svg"
+  },
+  {
+    "id": "cloud",
+    "label": "云同步",
+    "category": "状态",
+    "file": "cloud.svg"
+  },
+  {
+    "id": "wifi",
+    "label": "网络连接",
+    "category": "状态",
+    "file": "wifi.svg"
+  },
+  {
+    "id": "offline",
+    "label": "离线",
+    "category": "状态",
+    "file": "offline.svg"
+  },
+  {
+    "id": "alert",
+    "label": "提示",
+    "category": "状态",
+    "file": "alert.svg"
+  },
+  {
+    "id": "clock",
+    "label": "阅读时长",
+    "category": "个人",
+    "file": "clock.svg"
+  },
+  {
+    "id": "shuffle",
+    "label": "交叉切换",
+    "category": "操作",
+    "file": "shuffle.svg"
+  },
+  {
+    "id": "heart",
+    "label": "喜欢",
+    "category": "个人",
+    "file": "heart.svg"
+  },
+  {
+    "id": "home",
+    "label": "主页",
+    "category": "导航",
+    "file": "home.svg"
+  },
+  {
+    "id": "compass",
+    "label": "发现",
+    "category": "导航",
+    "file": "compass.svg"
+  },
+  {
+    "id": "user",
+    "label": "我的",
+    "category": "导航",
+    "file": "user.svg"
+  },
+  {
+    "id": "sort",
+    "label": "排序",
+    "category": "管理",
+    "file": "sort.svg"
+  },
+  {
+    "id": "copy",
+    "label": "复制",
+    "category": "操作",
+    "file": "copy.svg"
+  },
+  {
+    "id": "quote",
+    "label": "摘录",
+    "category": "阅读",
+    "file": "quote.svg"
+  },
+  {
+    "id": "play",
+    "label": "播放",
+    "category": "阅读",
+    "file": "play.svg"
+  },
+  {
+    "id": "checkSquare",
+    "label": "已选择",
+    "category": "状态",
+    "file": "checkSquare.svg"
+  },
+  {
+    "id": "square",
+    "label": "未选择",
+    "category": "状态",
+    "file": "square.svg"
+  },
+  {
+    "id": "info",
+    "label": "信息",
+    "category": "状态",
+    "file": "info.svg"
+  },
+  {
+    "id": "lock",
+    "label": "隐私",
+    "category": "状态",
+    "file": "lock.svg"
+  },
+  {
+    "id": "archive",
+    "label": "归档",
+    "category": "管理",
+    "file": "archive.svg"
+  },
+  {
+    "id": "undo",
+    "label": "撤销",
+    "category": "操作",
+    "file": "undo.svg"
+  },
+  {
+    "id": "bookshelf",
+    "label": "书架",
+    "category": "导航",
+    "file": "bookshelf.svg"
+  },
+  {
+    "id": "source",
+    "label": "换源",
+    "category": "阅读",
+    "file": "source.svg"
+  },
+  {
+    "id": "notes",
+    "label": "笔记",
+    "category": "阅读",
+    "file": "notes.svg"
+  },
+  {
+    "id": "type",
+    "label": "排版",
+    "category": "阅读",
+    "file": "type.svg"
+  },
+  {
+    "id": "collection",
+    "label": "书源库",
+    "category": "管理",
+    "file": "collection.svg"
+  },
+  {
+    "id": "target",
+    "label": "阅读目标",
+    "category": "个人",
+    "file": "target.svg"
+  },
+  {
+    "id": "chart",
+    "label": "阅读统计",
+    "category": "个人",
+    "file": "chart.svg"
+  },
+  {
+    "id": "conflict",
+    "label": "版本差异",
+    "category": "状态",
+    "file": "conflict.svg"
+  }
+]

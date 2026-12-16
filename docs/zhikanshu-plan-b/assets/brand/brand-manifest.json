@@ -1,0 +1,96 @@
+{
+  "name": "只看书 · 翻页如飞",
+  "version": "1.4.0",
+  "createdOn": "2026-12-12",
+  "timezone": "Asia/Shanghai",
+  "assetType": "raster logo, PNG",
+  "primary": "app-icon-1024.png",
+  "transparentMarkIncluded": false,
+  "generation": "image_gen built-in: asymmetric white turning-paper wing on a bright blue-to-cornflower background",
+  "exports": "ImageMagick: proportional size-only resampling, no design changes",
+  "sizes": [
+    1024,
+    512,
+    256,
+    192,
+    180,
+    128,
+    96,
+    72,
+    64,
+    48,
+    32
+  ],
+  "originalSize": [
+    1254,
+    1254
+  ],
+  "notes": [
+    "The asymmetrical paper silhouette is part of the mark; do not mirror or rotate individual pieces.",
+    "The square background is opaque and full bleed; platform corner masking belongs to the consuming app.",
+    "The icon is a PNG bitmap, not an editable SVG. The 54 functional SVG icons are separate assets.",
+    "The 128 px image is embedded in src/brand.js for standalone HTML delivery."
+  ],
+  "files": [
+    {
+      "path": "app-icon-1024.png",
+      "bytes": 770416,
+      "sha256": "33a4c7204795c7ac30a22b0c6a872e55be452722d7d679ebde42b7e672d011a8"
+    },
+    {
+      "path": "app-icon-128.png",
+      "bytes": 11861,
+      "sha256": "4357651055c227a6690640d73d158241c1e8991d28dc1a6b49554a29549e339d"
+    },
+    {
+      "path": "app-icon-180.png",
+      "bytes": 21661,
+      "sha256": "06836f7d3b132c184b4ebff64870ee72071c9ae6ac7e71166b9f7cf4bd3b452e"
+    },
+    {
+      "path": "app-icon-192.png",
+      "bytes": 24435,
+      "sha256": "bf7443ca91457ada7945f39b87ed813163de0679f5f9af8fa7b006d910cc1760"
+    },
+    {
+      "path": "app-icon-256.png",
+      "bytes": 42634,
+      "sha256": "6f7bb5dd427544ee4ca2878013f052105b6c9f64e56a2ac7182ea90009a822bf"
+    },
+    {
+      "path": "app-icon-32.png",
+      "bytes": 1523,
+      "sha256": "87c5a0a4d68d2bfcb0658a543c7ca4912be83ec7ef88a877742331ac6faef44e"
+    },
+    {
+      "path": "app-icon-48.png",
+      "bytes": 2591,
+      "sha256": "4eed80645a2fdc53948174bdb0a3fcfb27dd476d2f3939737780ab2ebb757089"
+    },
+    {
+      "path": "app-icon-512.png",
+      "bytes": 177623,
+      "sha256": "95a21fa1b393f4ea5452ceb2815f4fd0cb638ac38e2881bba1ef50a88a3a096a"
+    },
+    {
+      "path": "app-icon-64.png",
+      "bytes": 3951,
+      "sha256": "d9d96c61f9f2b3f01464675e889cdfba422324b9b04fe3ebf3ea024b5f036a91"
+    },
+    {
+      "path": "app-icon-72.png",
+      "bytes": 4723,
+      "sha256": "aa06198f3d2fcb73cd5a57028c8d1b2370e165eb225ef72e195795964a37b55d"
+    },
+    {
+      "path": "app-icon-96.png",
+      "bytes": 7438,
+      "sha256": "f918da57dda61a0062a49bbc2f905621e2f687f7e403561f1a405841cb26847c"
+    },
+    {
+      "path": "originals/app-icon-original.png",
+      "bytes": 1273074,
+      "sha256": "f9fbebf0f1c782844eb53ff61ff6c1fe6658b40948903d9405e2b0fc8550f970"
+    }
+  ]
+}
