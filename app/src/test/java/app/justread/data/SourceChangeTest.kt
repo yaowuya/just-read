@@ -1,7 +1,10 @@
 package app.justread.data
 
 import app.justread.domain.*
+import app.justread.reader.Anchor
+import app.justread.reader.ChapterOffsets
 import app.justread.source.SearchHit
+import app.justread.ui.shelfStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
@@ -253,6 +256,202 @@ class SourceChangeTest {
         assertEquals(2, choice.index)
         assertEquals("第10章 春日", candidate(two, 6).chapters[choice.index].title)
     }
+
+    @Test fun switchingFromFinishedShortCatalogKeepsTheAnchorAndShowsUnreadChapters() {
+        val current = old.copy(
+            chapters = listOf(ChapterMeta("short-1", "第一章", from.url + "/1", cached = true)),
+            chapterIndex = 0, paragraphIndex = 1, chapterFraction = 1f, finished = true,
+        )
+        val target = candidate(two).copy(author = current.author, chapters = listOf(
+            ChapterMeta("long-1", "第一章", two.url + "/1"),
+            ChapterMeta("long-2", "第二章", two.url + "/2"),
+        ))
+        val body = listOf("开头", "正文", "末句")
+        val chapter = matchEdition(current, target).index
+        val position = findPassage(body, "末句", current.paragraphIndex, current.characterOffset)
+        val book = LibraryFile(books = listOf(current)).rebindBook(
+            current, target, chapter, body, position, ChangeSourceSettings(),
+        ).books.single()
+
+        assertEquals("long-1", book.chapters[book.chapterIndex].id)
+        assertEquals(2 to 2, book.paragraphIndex to book.characterOffset)
+        assertEquals("已读 50.0%", shelfStatus(book))
+        val readerPercent = ChapterOffsets(body).percent(
+            book.chapterIndex, book.chapters.size, Anchor(book.paragraphIndex, book.characterOffset), book.finished,
+        )
+        assertEquals(50, readerPercent)
+    }
+
+    @Test fun switchingToAnEditionWithoutNewTextAfterTheOldEndingStaysFinished() {
+        val current = completedCatalog(from, "序章", "第一章", "终章")
+        val editions = listOf(
+            remoteCatalog(two, "序章", "第一章", "终章"),
+            remoteCatalog(two, "第一章", "终章"),
+            remoteCatalog(two, "前言", "序章", "第一章", "终章"),
+            remoteCatalog(two, "序章", "终章", "第一章"),
+            remoteCatalog(two, "前言", "序章", "终章", "第一章"),
+        )
+        for (edition in editions) {
+            val saved = current.switchTo(edition)
+            assertEquals("终章", saved.chapters[saved.chapterIndex].title)
+            assertEquals(edition.chapters.map { it.title }.joinToString(), "已读完", shelfStatus(saved))
+        }
+    }
+
+    @Test fun nonReadableTrailingEntriesDoNotReopenCompletedReading() {
+        val current = completedCatalog(from, "终章")
+        val target = remoteCatalog(two, "终章", "第二卷", "付费章", "缺少正文地址")
+        val entries = target.chapters
+        val saved = current.switchTo(target.copy(chapters = listOf(
+            entries[0], entries[1].copy(volume = true), entries[2].copy(vip = true), entries[3].copy(url = null),
+        )))
+        assertEquals("已读完", shelfStatus(saved))
+    }
+
+    @Test fun replacingOmittedEarlierEntriesWithNewReadableTailStillReopensCompletedReading() {
+        val current = completedCatalog(from, "序章", "第一章", "终章")
+        val target = remoteCatalog(two, "终章", "番外")
+        val saved = current.switchTo(target)
+        assertEquals("终章", saved.chapters[saved.chapterIndex].title)
+        assertEquals("已读 50.0%", shelfStatus(saved))
+    }
+
+    @Test fun oldTrailingVolumeDoesNotHideNewReadableTextAtTheMappedAnchor() {
+        val current = completedCatalog(from, "终章", "番外卷").let { book ->
+            book.copy(chapters = listOf(book.chapters[0], book.chapters[1].copy(volume = true, url = null)))
+        }
+        val target = remoteCatalog(two, "终章", "番外卷", "番外").let { book ->
+            book.copy(chapters = listOf(book.chapters[0], book.chapters[1].copy(volume = true, url = null), book.chapters[2]))
+        }
+        val saved = current.switchTo(target, 0 to 0)
+        assertEquals("番外", saved.chapters[saved.chapterIndex].title)
+        assertEquals(0f, saved.chapterFraction ?: -1f, 0f)
+        assertFalse(saved.finished)
+    }
+
+    @Test fun finishedBookNotAtOldEndStillReopensWhenNewSourceAddsReadableChapters() {
+        val current = completedCatalog(from, "第一章", "第二章").copy(chapterIndex = 0)
+        val target = remoteCatalog(two, "第一章", "第二章", "第三章")
+        val saved = current.switchTo(target)
+        assertFalse(saved.finished)
+        assertEquals("已读 33.3%", shelfStatus(saved))
+    }
+
+    @Test fun nonConfidentMatchWithTrailingVolumeStillReopensWhenNewChaptersFollow() {
+        val current = completedCatalog(from, "第五百章 决战", "第二卷").let { book ->
+            book.copy(chapters = listOf(book.chapters[0], book.chapters[1].copy(volume = true, url = null)))
+        }
+        val target = remoteCatalog(two, "第500章 决战", "第二卷", "第501章 新篇").let { book ->
+            book.copy(
+                author = "作者：${current.author}",
+                chapters = listOf(book.chapters[0], book.chapters[1].copy(volume = true, url = null), book.chapters[2]),
+            )
+        }
+        assertFalse(matchEdition(current, target).confident)
+        val saved = current.switchTo(target, 0 to 0)
+        assertFalse(saved.finished)
+        assertNotEquals("已读完", shelfStatus(saved))
+    }
+
+    @Test fun nonConfidentMatchWithOmittedEarlierChaptersStillReopensOnNewTail() {
+        val current = completedCatalog(from, "序章", "第一章", "第五百章 决战")
+        val target = remoteCatalog(two, "第500章 决战", "第501章 新篇").copy(author = "作者：${current.author}")
+        assertFalse(matchEdition(current, target).confident)
+        val saved = current.switchTo(target)
+        assertFalse(saved.finished)
+        assertEquals("已读 50.0%", shelfStatus(saved))
+    }
+
+    @Test fun finishedBookWithLargerTocCountStillReopensWhenNewSourceAddsChapters() {
+        val current = completedCatalog(from, "第一章").copy(tocCount = 10)
+        val target = remoteCatalog(two, "第一章", "第二章")
+        val saved = current.switchTo(target)
+        assertFalse(saved.finished)
+        assertEquals("已读 50.0%", shelfStatus(saved))
+    }
+
+    @Test fun archivePredicateDetectsNewReadableTailWithoutRemoteUrl() {
+        val archiveChapters = listOf(
+            ChapterMeta("a-1", "第一章", url = null),
+            ChapterMeta("a-2", "第二章", url = null),
+        )
+        val current = Book(
+            id = "archive", title = old.title, author = old.author,
+            chapters = archiveChapters.take(1), chapterIndex = 0, finished = true,
+        )
+        val localReadable: (ChapterMeta) -> Boolean = { !it.volume && !it.locked }
+        val extended = current.copy(chapters = archiveChapters)
+        assertTrue(hasNewReadableTail(current, extended, target = 0, readable = localReadable))
+
+        val lockedTail = current.copy(chapters = listOf(archiveChapters[0], archiveChapters[1].copy(vip = true)))
+        assertFalse(hasNewReadableTail(current, lockedTail, target = 0, readable = localReadable))
+
+        val same = current.copy(chapters = archiveChapters.take(1))
+        assertFalse(hasNewReadableTail(current, same, target = 0, readable = localReadable))
+    }
+
+    @Test fun switchingWithoutLocalCoverAdoptsCandidateCoverForBackgroundRefresh() {
+        val targetCover = "${two.url}/cover.jpg"
+        val target = candidate(two).copy(coverUrl = targetCover, coverRevision = 0L)
+        val noLocalCover = old.copy(coverUrl = "${from.url}/broken.jpg", coverRevision = 0L)
+
+        val saved = LibraryFile(books = listOf(noLocalCover)).rebindBook(
+            noLocalCover, target, 2, listOf("正文"), 0 to 0, ChangeSourceSettings(migrateCover = true),
+        ).books.single()
+
+        assertEquals(targetCover, saved.coverUrl)
+        assertEquals(0L, saved.coverRevision)
+        assertEquals(targetCover, saved.pendingShelfCoverUrl())
+    }
+
+    @Test fun switchingWhenLocalCoverFileIsMissingResetsRevisionAndAdoptsCandidateCover() {
+        val targetCover = "${two.url}/cover.jpg"
+        val target = candidate(two).copy(coverUrl = targetCover, coverRevision = 0L)
+        val missingFile = old.copy(coverUrl = "${from.url}/gone.jpg", coverRevision = 99L)
+
+        val saved = LibraryFile(books = listOf(missingFile)).rebindBook(
+            missingFile, target, 2, listOf("正文"), 0 to 0, ChangeSourceSettings(migrateCover = true),
+            hasLocalCover = false,
+        ).books.single()
+
+        assertEquals(targetCover, saved.coverUrl)
+        assertEquals(0L, saved.coverRevision)
+        assertEquals(targetCover, saved.pendingShelfCoverUrl())
+    }
+
+    @Test fun switchingWithLocalCoverRespectsMigrateCoverSetting() {
+        val targetCover = "${two.url}/new-cover.jpg"
+        val target = candidate(two).copy(coverUrl = targetCover, coverRevision = 0L)
+        val withLocalCover = old.copy(coverUrl = "${from.url}/saved.jpg", coverRevision = 99L)
+
+        val kept = LibraryFile(books = listOf(withLocalCover)).rebindBook(
+            withLocalCover, target, 2, listOf("正文"), 0 to 0, ChangeSourceSettings(migrateCover = true),
+        ).books.single()
+        assertEquals(withLocalCover.coverUrl, kept.coverUrl)
+        assertEquals(99L, kept.coverRevision)
+        assertNull(kept.pendingShelfCoverUrl())
+
+        val replaced = LibraryFile(books = listOf(withLocalCover)).rebindBook(
+            withLocalCover, target, 2, listOf("正文"), 0 to 0, ChangeSourceSettings(migrateCover = false),
+        ).books.single()
+        assertEquals(targetCover, replaced.coverUrl)
+        assertEquals(0L, replaced.coverRevision)
+        assertEquals(targetCover, replaced.pendingShelfCoverUrl())
+    }
+
+    private fun remoteCatalog(source: BookSource, vararg titles: String) = Book(
+        id = source.name, title = old.title, author = old.author, sourceId = source.url, url = source.url + "/book",
+        chapters = titles.mapIndexed { i, title -> ChapterMeta("${source.name}-$i", title, "${source.url}/c/$i") },
+        tocCount = titles.size,
+    )
+
+    private fun completedCatalog(source: BookSource, vararg titles: String) =
+        remoteCatalog(source, *titles).copy(chapterIndex = titles.lastIndex, chapterFraction = 1f, lastOpenedAt = 42, finished = true)
+
+    private fun Book.switchTo(candidate: Book, position: Pair<Int, Int> = 0 to 4): Book =
+        LibraryFile(books = listOf(this)).rebindBook(
+            this, candidate, matchEdition(this, candidate).index, listOf("已读末句"), position, ChangeSourceSettings(),
+        ).books.single()
 
     @Test fun migrationPreservesUserFieldsAndRemapsOnlyMatchingBookmarks() {
         val to = candidate(two)

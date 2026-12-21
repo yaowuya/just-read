@@ -104,6 +104,7 @@ data class Note(
     val isBookmark: Boolean get() = body.isBlank()
 }
 
+/** 保存排版和手选纸色；自动夜间纸色只影响显示，不覆盖手选值。 */
 @Serializable
 data class ReaderSettings(
     val theme: String = "paper",
@@ -119,7 +120,11 @@ data class ReaderSettings(
     val wifiOnlyDownloads: Boolean = false,
     val margin: Float = 26f,
     val autoHideTools: Boolean = true,
+    val autoNightPaper: Boolean = true,
 ) {
+    /** 应用进入夜晚时可临时使用夜读纸色，不改写手选纸色。 */
+    fun displayedPaper(appNight: Boolean): String = if (autoNightPaper && appNight) "dark" else theme
+
     fun clamped(): ReaderSettings = copy(
         theme = theme.takeIf { it in THEMES } ?: "paper",
         flow = if (flow == "scrolling") "scrolling" else "paged",
@@ -207,7 +212,7 @@ data class LibraryFile(
     // 仅保存已在本机出现过的旧版归档目录，以便恢复另一版本后仍能切回原文。
     val archiveEditions: Map<String, List<Book>> = emptyMap(),
 ) {
-    /** 明确选择三项外观之一；阅读纸色在 settings.theme 里单独保存，不随外观改变。 */
+    /** 明确选择三项外观之一，不改写保存在 settings.theme 中的手选纸色。 */
     internal fun withAppearance(mode: String): LibraryFile {
         require(mode in APPEARANCES) { "外观选项无效。" }
         // 选择与迁移标记在同一次写入里落盘：漏记标记会让下次启动把明确选择当成旧偏好迁回跟随系统。

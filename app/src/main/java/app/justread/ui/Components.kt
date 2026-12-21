@@ -140,7 +140,7 @@ private val SpecialCoverTones = mapOf(
  * 书封 `.cover`：五种设计配色（蓝、粉、杏、绿、淡紫）、书脊线和装饰圆环；两本样书另有专属配色。
  *
  * 尺寸由调用方决定：宽度放在 [modifier] 里，比例用 [aspectRatio]（网格 2:2.95、续读卡 2:3、列表 58×85）。
- * 用户主动刷新过网络封面后改用缓存图片。
+ * 网络封面成功保存后使用缓存图片（入架时后台获取，也可手动刷新）。
  */
 @Composable
 fun BookCover(book: Book, modifier: Modifier = Modifier, aspectRatio: Float = 2f / 3f) {
@@ -159,7 +159,7 @@ fun BookCover(book: Book, modifier: Modifier = Modifier, aspectRatio: Float = 2f
     // 图案跟着配色轮换；专属配色的两本用默认的同心圆。
     val artIndex = if (special == null) toneIndex else 0
     val context = LocalContext.current
-    // 用户没有主动刷新封面之前，一直使用排版书封，不自动请求网络图片。
+    // 这里只读磁盘，不因列表滚动或重组发网；没有可用缓存时显示排版书封。
     if (book.remote && book.coverRevision != 0L) {
         val cover = androidx.compose.runtime.produceState<android.graphics.Bitmap?>(null, book.coverUrl, book.coverRevision) {
             value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {

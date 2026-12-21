@@ -15,8 +15,8 @@
 
 - Rule ID: P002
 - Applies to: appRoot `app/`，应用主题、阅读器和偏好恢复
-- Rule: 外观默认跟随系统；用户在设置中明确选择白天或夜晚时固定该模式。阅读纸色单独保存，不随应用或系统明暗切换。升级时旧版固定外观一次性改为跟随系统，不把系统当下的明暗写成用户偏好。
-- Evidence: `app/src/main/java/app/justread/ui/theme/Theme.kt:402-408` 按保存的外观决定应用明暗。`app/src/main/java/app/justread/domain/Models.kt:213-216` 一次性迁移旧外观。`app/src/main/java/app/justread/ui/reader/ReaderTones.kt:30-45` 只按纸色设置取色。`app/src/main/java/app/justread/ui/screens/SettingsScreen.kt:237-244` 分开提供外观与纸色选项。
+- Rule: 外观默认跟随系统；用户在设置中明确选择白天或夜晚时固定该模式。手选阅读纸色单独保存且不被外观切换改写；默认开启「自动切换夜间纸色」，应用进入夜晚时临时使用夜读纸色、回到白天恢复手选纸色，关闭后始终使用手选纸色。升级时旧版固定外观一次性改为跟随系统，不把系统当下的明暗写成用户偏好。
+- Evidence: `app/src/main/java/app/justread/ui/theme/Theme.kt:402-408` 按保存的外观决定应用明暗。`app/src/main/java/app/justread/domain/Models.kt:123-126` 定义 `autoNightPaper` 与 `displayedPaper`，`app/src/main/java/app/justread/domain/Models.kt:216-222` 在 `withAppearance` 中保留手选纸色并一次性迁移旧外观。`app/src/main/java/app/justread/ui/reader/ReaderScreen.kt:187` 按 `displayedPaper` 取纸色。`app/src/main/java/app/justread/ui/screens/SettingsScreen.kt:197-199` 与 `app/src/main/java/app/justread/ui/screens/SettingsScreen.kt:242-263` 提供「自动切换夜间纸色」与外观选项。`app/src/test/java/app/justread/PortRegressionTest.kt:60-79` 覆盖自动夜间纸色及关闭后固定纸色。
 
 ### P003 — 首次安装不注入样书
 

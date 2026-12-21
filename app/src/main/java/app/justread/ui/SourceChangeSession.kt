@@ -4,7 +4,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import app.justread.data.LibraryRepository
+import app.justread.data.SourceCandidateCache
 import app.justread.data.SourceChange
+import app.justread.domain.Book
+import app.justread.domain.BookSource
 import app.justread.domain.ChangeSourceSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -17,8 +20,18 @@ internal data class ChangeRequest(
     val ids: List<String>, val sources: Set<String>, val options: ChangeSourceSettings,
     val single: Boolean, val keyword: String?,
     val resetPosition: Boolean = false,
-    val originChapterId: String? = null,
+    val allSources: Boolean = false,
 )
+
+private data class CandidateCacheKey(
+    val bookId: String, val keyword: String?, val checkAuthor: Boolean, val scope: Set<String>?,
+)
+
+// The catalog is reusable at another reading position. Match and word-count labels are
+// evaluated against the current chapter when displayed, not part of the search identity.
+private fun ChangeRequest.cacheKey(): CandidateCacheKey? = ids.singleOrNull()?.takeIf { single }?.let {
+    CandidateCacheKey(it, keyword, options.checkAuthor, sources.takeUnless { allSources })
+}
 
 private typealias ChangeScan = suspend (
     input: ChangeRequest,
@@ -28,9 +41,13 @@ private typealias ChangeScan = suspend (
     onSourceDone: (String, Boolean) -> Unit,
 ) -> List<SourceChange>
 
-/** 持有面板内的换源预览；仅打开的面板可应用候选。入口和扫描回调都在 [scope] 的主线程上更新状态。 */
-internal class SourceChangeSession(private val scope: CoroutineScope, private val scan: ChangeScan) {
-    constructor(repository: LibraryRepository, scope: CoroutineScope) : this(scope, { input, skip, progress, onPreview, onSourceDone ->
+/** 持有换源任务与候选；面板可主动将任务转到所属的 [scope]，查找本身不修改书籍。所有状态在主线程更新。 */
+internal class SourceChangeSession(
+    private val scope: CoroutineScope,
+    private val disk: SourceCandidateCache? = null,
+    private val scan: ChangeScan,
+) {
+    constructor(repository: LibraryRepository, scope: CoroutineScope, disk: SourceCandidateCache) : this(scope, disk, { input, skip, progress, onPreview, onSourceDone ->
         repository.setChangeSettings(input.options)
         repository.previewChanges(
             input.ids, input.sources, input.options, input.single, input.keyword,
@@ -50,6 +67,8 @@ internal class SourceChangeSession(private val scope: CoroutineScope, private va
     var status by mutableStateOf("")
         private set
     var searching by mutableStateOf(false)
+        private set
+    var inBackground by mutableStateOf(false)
         private set
 
     /** 当前结果来自上次完成搜索的缓存，尚未刷新。 */
@@ -76,29 +95,51 @@ internal class SourceChangeSession(private val scope: CoroutineScope, private va
     private val completedSources = linkedSetOf<String>()
     private val progressPattern = Regex("""书源\s+\d+/(\d+)\s*$""")
 
-    // 面板重开可恢复同一范围内上次完成的候选，缓存仅在本进程有效。
-    private val remembered = linkedMapOf<String, List<SourceChange>>()
+    private val remembered = linkedMapOf<CandidateCacheKey, List<SourceChange>>()
 
-    private fun cacheKey(input: ChangeRequest): String = buildString {
-        append(input.ids.sorted().joinToString(","))
-        append('|').append(input.single)
-        append('|').append(input.keyword.orEmpty())
-        append('|').append(input.sources.sorted().joinToString(","))
-        append('|').append(input.options)
-        append('|').append(input.resetPosition)
-        append('|').append(input.originChapterId.orEmpty())
+    /** 换到其他书不会隐式抢占当前后台扫描；同一任务可从原面板或书架重新打开。 */
+    fun backgroundBlocks(ids: List<String>, single: Boolean): Boolean {
+        val current = request ?: return false
+        return inBackground && searching && (current.ids != ids || current.single != single)
+    }
+
+    /** 把当前扫描交回应用作用域，关闭面板不结束它。此时仍占用唯一的换源扫描槽。 */
+    fun continueInBackground(input: ChangeRequest?): Boolean {
+        if (input == null || request !== input || !searching) return false
+        inBackground = true
+        return true
+    }
+
+    /** 普通退出取消面板任务。转到后台后保留，直到重新打开并查看结果。 */
+    fun close(input: ChangeRequest?) {
+        if (input != null && request === input && !(inBackground && searching)) clear()
+    }
+
+    /** 先接回活跃任务，再读完成的本地候选；只有无缓存才启动首次查找。 */
+    suspend fun open(input: ChangeRequest, book: Book, eligible: List<BookSource>) {
+        if (request?.let { it.ids == input.ids && it.single == input.single } == true) return
+        if (restore(input, book) || backgroundBlocks(input.ids, input.single)) return
+        val before = request
+        val saved = if (input.allSources) disk?.read(book, input.options.checkAuthor, eligible) else null
+        if (request !== before) return  // 读盘期间另一面板已取得任务，不能覆盖它。
+        if (saved != null) {
+            remember(input, listOf(saved))
+            restore(input, book)
+        } else if (input.sources.isNotEmpty()) start(input, book)
     }
 
     /** 开始一轮新查找；旧缓存展示到本轮候选到达为止，不作为本轮的候选累计。 */
-    fun start(input: ChangeRequest) {
+    fun start(input: ChangeRequest, book: Book? = null): Boolean {
+        if (backgroundBlocks(input.ids, input.single)) return false
         clear()
         request = input
-        partial = remembered[cacheKey(input)].orEmpty()
+        partial = cached(input, book).orEmpty()
         fromCache = input.single && partial.isNotEmpty()
         searching = true
         progressTotal = input.sources.size
         status = if (partial.isNotEmpty()) "上次搜索结果 · 正在刷新…" else "正在查找…"
         launch(input)
+        return true
     }
 
     /** 继续面板内暂停的单书查找，仍使用原请求；仓库跳过已完成和已停用的来源。 */
@@ -163,7 +204,7 @@ internal class SourceChangeSession(private val scope: CoroutineScope, private va
         if (failed) failedSources++
     }
 
-    private fun finish(input: ChangeRequest, prior: List<SourceChange>, priorFailures: Int, result: List<SourceChange>) {
+    private suspend fun finish(input: ChangeRequest, prior: List<SourceChange>, priorFailures: Int, result: List<SourceChange>) {
         if (input.single) {
             progressTotal = progressDone
             if (failedSources > 0 && failedSources == progressDone) {
@@ -174,6 +215,7 @@ internal class SourceChangeSession(private val scope: CoroutineScope, private va
             progressDone = progressTotal
         }
         val merged = if (input.single) mergeResumedResult(prior, priorFailures, result) else result
+        if (input.allSources) merged.singleOrNull()?.let { disk?.write(it, input.options.checkAuthor) }
         preview = merged
         partial = merged
         remember(input, merged)
@@ -187,9 +229,10 @@ internal class SourceChangeSession(private val scope: CoroutineScope, private va
     }
 
     /** 打开面板时直接显示上次完成的结果，不立即联网；返回 false 表示没有可复用结果。 */
-    fun restore(input: ChangeRequest): Boolean {
+    fun restore(input: ChangeRequest, book: Book? = null): Boolean {
+        if (backgroundBlocks(input.ids, input.single)) return false
+        val cached = cached(input, book) ?: return false
         clear()
-        val cached = remembered[cacheKey(input)] ?: return false
         request = input
         preview = cached
         partial = cached
@@ -198,6 +241,11 @@ internal class SourceChangeSession(private val scope: CoroutineScope, private va
         status = "上次搜索结果"
         return true
     }
+
+    private fun cached(input: ChangeRequest, book: Book?): List<SourceChange>? =
+        remembered[input.cacheKey()]?.map { saved ->
+            saved.copy(book = book ?: saved.book, candidates = saved.candidates.filter { it.source.url in input.sources })
+        }
 
     /** 停止但保留本轮候选和进度，仅本面板可继续，不能作为完成的扫描恢复。 */
     fun stop() {
@@ -215,7 +263,7 @@ internal class SourceChangeSession(private val scope: CoroutineScope, private va
     }
 
     private fun remember(input: ChangeRequest, result: List<SourceChange>) {
-        val key = cacheKey(input)
+        val key = input.cacheKey() ?: return
         remembered.remove(key)
         remembered[key] = result
         while (remembered.size > 8) remembered.remove(remembered.keys.first())
@@ -230,6 +278,7 @@ internal class SourceChangeSession(private val scope: CoroutineScope, private va
         failedSources = 0
         searchError = null
         searching = false
+        inBackground = false
         fromCache = false
         stopped = false
         progressDone = 0

@@ -363,29 +363,43 @@ private fun locateMarkParagraph(body: List<String>, mark: ReaderMark): Int? {
     return body.indices.filter { ReaderMark.fingerprint(body[it]) == mark.fingerprint }.singleOrNull()
 }
 
-/** Keep the annotation's provenance. Its logical location can move, but old text is not new proof. */
+/**
+ * 提交整本换源及映射后的锚点；迁移进度时，只要新目录在落点处或之后包含旧目录没有的新可读章节，
+ * 就撤销旧版的完读标记。保留旧封面元数据时，若本地尚无已缓存封面文件，则改用新源封面地址并将
+ * `coverRevision` 置 0，便于后台自动补齐封面；标注位置可以移动，但旧正文不能当作新版本的原文证据。
+ */
 internal fun LibraryFile.rebindBook(
     current: Book, candidate: Book, target: Int, fetched: List<String>, position: Pair<Int, Int>, options: ChangeSourceSettings,
+    hasLocalCover: Boolean = current.coverRevision != 0L,
     onUnmigrated: (Int) -> Unit = {},
 ): LibraryFile {
     require(fetched.isNotEmpty() && target in candidate.chapters.indices)
     val (paragraph, offset) = if (options.migrateReadingProgress) position else 0 to 0
     val fraction = (fetched.take(paragraph).sumOf { it.length } + offset).toFloat() / fetched.sumOf { it.length }.coerceAtLeast(1)
+    val index = EditionIndex(current, candidate)
+    val keepCover = options.migrateCover && hasLocalCover && current.coverUrl != null
+    val resolvedCoverUrl = when {
+        keepCover -> current.coverUrl
+        options.migrateCover -> candidate.coverUrl ?: current.coverUrl
+        else -> candidate.coverUrl
+    }
+    val resolvedCoverRevision = if (keepCover) current.coverRevision else 0L
     val updated = candidate.copy(id = current.id, title = current.title,
         author = if (options.migrateAuthor) current.author else candidate.author,
         description = if (options.migrateRemark) current.description else candidate.description,
         category = if (options.migrateCategory) current.category else candidate.category,
-        coverUrl = if (options.migrateCover) current.coverUrl ?: candidate.coverUrl else candidate.coverUrl,
+        coverUrl = resolvedCoverUrl,
         coverStyle = if (options.migrateCover) current.coverStyle else candidate.coverStyle,
-        coverRevision = if (options.migrateCover && current.coverUrl != null) current.coverRevision else candidate.coverRevision,
+        coverRevision = resolvedCoverRevision,
         chapterIndex = target, paragraphIndex = paragraph, characterOffset = offset, chapterFraction = fraction.coerceIn(0f, 1f),
         lastOpenedAt = current.lastOpenedAt, groupIds = current.groupIds, addedAt = current.addedAt,
-        pinned = current.pinned, finished = current.finished && options.migrateReadingProgress, inShelf = true,
+        pinned = current.pinned,
+        finished = current.finished && options.migrateReadingProgress && !hasNewReadableTail(current, candidate, target),
+        inShelf = true,
         chapters = candidate.chapters.mapIndexed { i, chapter ->
             val cached = !options.deleteCachedChapters && i == target
             chapter.copy(cached = cached, paragraphCount = if (cached) fetched.size else 0)
         })
-    val index = EditionIndex(current, candidate)
     val mapped = notes.map { note ->
         if (note.bookId != current.id || !current.remote) return@map note
         val chapter = index.match(note.chapterIndex).index
@@ -427,4 +441,27 @@ internal fun LibraryFile.rebindBook(
         notes = mapped,
         marks = rebound.marks,
     )
+}
+
+/**
+ * 判断新目录在换源落点处或之后是否包含旧目录未收录的新可读章节。
+ * 若旧位置停在卷标题等非正文条目上，落点本身也计入候选新尾章；
+ * 仅前插章节、重排旧章或末尾新增不可读条目时返回 false。
+ */
+internal fun hasNewReadableTail(
+    current: Book,
+    candidate: Book,
+    target: Int,
+    readable: (ChapterMeta) -> Boolean = { it.canLoadSourceChapter() },
+): Boolean {
+    if (target !in candidate.chapters.indices) return false
+    val currentReadable = current.chapters.getOrNull(current.chapterIndex)?.let(readable) == true
+    val tailStart = if (currentReadable) target + 1 else target
+    if (tailStart >= candidate.chapters.size) return false
+    val oldTitles = current.chapters.asSequence()
+        .filter(readable)
+        .mapTo(hashSetOf()) { it.title.matchKey() }
+    return candidate.chapters.subList(tailStart, candidate.chapters.size).asSequence()
+        .filter(readable)
+        .any { it.title.matchKey() !in oldTitles }
 }

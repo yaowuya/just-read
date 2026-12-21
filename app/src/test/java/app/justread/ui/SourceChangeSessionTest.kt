@@ -1,9 +1,11 @@
 package app.justread.ui
 
 import app.justread.data.Candidate
+import app.justread.data.SourceCandidateCache
 import app.justread.data.SourceChange
 import app.justread.domain.Book
 import app.justread.domain.BookSource
+import app.justread.domain.ChapterMeta
 import app.justread.domain.ChangeSourceSettings
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -18,11 +20,14 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 /** 用可控回调检查换源面板看到的候选、进度、错误和缓存。 */
 @OptIn(ExperimentalCoroutinesApi::class)
 class SourceChangeSessionTest {
+    @get:Rule val temp = TemporaryFolder()
     private val book = Book("b", "书", "作者")
 
     private fun url(name: String) = "https://$name.test"
@@ -266,6 +271,123 @@ class SourceChangeSessionTest {
 
         assertTrue(session.restore(search))
         assertEquals(listOf(change("old")), session.preview)
+    }
+
+    @Test fun openingTheSameBookAtAnotherChapterReusesCompletedCandidates() = runTest {
+        val search = request("alternate")
+        val anotherChapter = book.copy(chapterIndex = 1, chapters = listOf(ChapterMeta("1", "第一章"), ChapterMeta("2", "第二章")))
+        var scans = 0
+        val session = SourceChangeSession(this) { _, _, _, _, onSourceDone ->
+            scans++
+            onSourceDone(url("alternate"), false)
+            listOf(change("alternate"))
+        }
+
+        session.start(search)
+        runCurrent()
+        session.clear()
+
+        assertTrue(session.restore(search.copy(resetPosition = true), anotherChapter))
+        assertTrue(session.fromCache)
+        assertEquals(anotherChapter, session.preview?.single()?.book)
+        assertEquals(listOf("alternate"), session.preview?.single()?.candidates?.map { it.source.name })
+        assertEquals(1, scans)
+    }
+
+    @Test fun allSourceCacheKeepsOnlyStillEligibleAlternativesAfterSwitch() = runTest {
+        val search = request("chosen", "remaining", "disabled").copy(allSources = true)
+        val session = SourceChangeSession(this) { _, _, _, _, onSourceDone ->
+            search.sources.forEach { onSourceDone(it, false) }
+            listOf(change("chosen", "remaining", "disabled"))
+        }
+
+        session.start(search)
+        runCurrent()
+        session.clear()
+        val current = book.copy(sourceId = url("chosen"))
+
+        assertTrue(session.restore(search.copy(sources = setOf(url("remaining"), url("new"))), current))
+        assertTrue(session.fromCache)
+        assertEquals(current, session.preview?.singleOrNull()?.book)
+        assertEquals(listOf("remaining"), session.preview?.singleOrNull()?.candidates?.map { it.source.name })
+        assertTrue(session.restore(search.copy(sources = setOf(url("new"))), current))
+        assertTrue(session.preview?.singleOrNull()?.candidates.orEmpty().isEmpty())
+    }
+
+    @Test fun openingWithDiskCacheRebindsSourcesWithoutDispatchingANewScan() = runTest {
+        val folder = temp.newFolder()
+        val search = request("disabled", "edited", "active").copy(allSources = true)
+        val valid = candidate("active").let { row ->
+            row.copy(book = row.book.copy(sourceId = row.source.url, url = "${row.source.url}/book", sourceVariables = mapOf("local" to "value")))
+        }
+        val stale = listOf("disabled", "edited").map { name -> candidate(name).let { it.copy(book = it.book.copy(sourceId = it.source.url)) } }
+        SourceCandidateCache(folder).write(SourceChange(book, stale + valid), checkAuthor = false)
+
+        val session = SourceChangeSession(this, SourceCandidateCache(folder)) { _, _, _, _, _ ->
+            error("Opening saved candidates must not scan sources again")
+        }
+        val sources = listOf(source("disabled").copy(enabled = false), source("edited").copy(rawJson = "{\"rule\":1}"), source("active").copy(name = "已改名"))
+        session.open(search, book, sources)
+
+        assertTrue(session.fromCache)
+        val restored = checkNotNull(session.preview).single().candidates.single()
+        assertEquals("已改名", restored.source.name)
+        assertEquals(valid.book.url, restored.book.url)
+        assertTrue(restored.book.sourceVariables.isEmpty())
+        assertFalse(session.searching)
+    }
+
+    @Test fun corruptedDiskCacheFallsBackToFirstSearch() = runTest {
+        val folder = temp.newFolder()
+        val disk = SourceCandidateCache(folder)
+        val search = request("active").copy(allSources = true)
+        disk.write(SourceChange(book, emptyList()), checkAuthor = false)
+        checkNotNull(folder.listFiles()).single().writeText("{truncated")
+        var scans = 0
+        val session = SourceChangeSession(this, disk) { _, _, _, _, onSourceDone ->
+            scans++
+            onSourceDone(url("active"), true)
+            listOf(change(failures = 1))
+        }
+
+        session.open(search, book, listOf(source("active")))
+        runCurrent()
+
+        assertEquals(1, scans)
+        assertFalse(session.fromCache)
+    }
+
+    @Test fun backgroundSearchSurvivesCloseAndOtherBookCannotReplaceIt() = runTest {
+        val search = request("alternate").copy(allSources = true)
+        val other = search.copy(ids = listOf("other"))
+        val mayFinish = CompletableDeferred<Unit>()
+        val session = SourceChangeSession(this) { _, _, _, _, onSourceDone ->
+            mayFinish.await()
+            onSourceDone(url("alternate"), false)
+            listOf(change("alternate"))
+        }
+        try {
+            session.start(search)
+            runCurrent()
+            assertTrue(session.continueInBackground(search))
+            session.close(search)
+
+            assertTrue(session.inBackground)
+            assertTrue(session.searching)
+            assertSame(search, session.request)
+            assertFalse(session.restore(other))
+            assertFalse(session.start(other))
+
+            mayFinish.complete(Unit)
+            runCurrent()
+            assertFalse(session.searching)
+            assertEquals(listOf(change("alternate")), session.preview)
+            session.close(search)
+            assertTrue(session.restore(search))
+            assertTrue(session.fromCache)
+        } finally {
+            mayFinish.complete(Unit)
+        }
     }
 
     @Test fun batchRetainsPerBookProgressTextAndFailureCounts() = runTest {
