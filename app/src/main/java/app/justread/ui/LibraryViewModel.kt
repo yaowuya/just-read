@@ -13,6 +13,8 @@ import app.justread.data.BackupCodec
 import app.justread.data.BackupPayload
 import app.justread.data.SearchPage
 import app.justread.data.SearchProgress
+import app.justread.data.SourceCandidateCache
+import app.justread.data.pendingShelfCoverUrl
 import app.justread.domain.Book
 import app.justread.domain.BookSource
 import app.justread.domain.ReaderSettings
@@ -32,8 +34,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStream
 import java.util.UUID
 
@@ -71,6 +76,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     private val prefetchJobs = mutableMapOf<String, Job>()
     private val prefetchLoads = mutableMapOf<String, Deferred<Boolean>>()
     private val prefetchFailures = PrefetchFailures()
+    private val shelfCoverRequests = Semaphore(3)
     private val positions = Channel<PositionUpdate>(Channel.UNLIMITED)
     var searchPending by mutableStateOf(false)
         private set
@@ -331,7 +337,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    internal val sourceChanges = SourceChangeSession(repository, viewModelScope)
+    internal val sourceChanges = SourceChangeSession(repository, viewModelScope, SourceCandidateCache(File(app.cacheDir, "source-candidates-v1")))
     internal fun saveChangeSettings(value: app.justread.domain.ChangeSourceSettings) = work { repository.setChangeSettings(value) }
 
     /** 停止旧版预取，再按调用方选择的确认方式交由仓库换源。 */
@@ -339,16 +345,22 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         plan: app.justread.data.SourceChange, picked: app.justread.data.Candidate, mode: String,
         options: app.justread.domain.ChangeSourceSettings, confirm: app.justread.data.ConfirmChapter,
         compare: app.justread.data.ConfirmChapterComparison? = null,
+        refreshCatalog: Boolean = false,
     ): app.justread.data.ChangeResult? {
         prefetchJobs.remove(plan.book.id)?.cancel()
         prefetchFailures.reset(plan.book.id)
-        return repository.applyChange(plan.book, picked, mode, options, confirm, compare)
+        val target = if (refreshCatalog) repository.reloadSourceCandidate(plan.book, picked, options.checkAuthor) else picked
+        return repository.applyChange(plan.book, target, mode, options, confirm, compare).also { changed ->
+            // 已有有效本地封面时 pendingShelfCoverUrl 为 null，fetchShelfCover 会直接返回。
+            if (mode == "book" || mode == "copy") changed?.book?.let(::fetchShelfCover)
+        }
     }
 
     fun switchSource(bookId: String, hit: SearchHit, mode: String, confirm: app.justread.data.ConfirmChapter, onDone: (Book) -> Unit) = work {
         prefetchJobs.remove(bookId)?.cancel()
         prefetchFailures.reset(bookId)
         val book = repository.switchSource(bookId, hit, mode, confirm) ?: return@work
+        if (mode == "book" || mode == "copy") fetchShelfCover(book)
         onDone(book)
         message = when (mode) {
             "chapter" -> "已更新本章正文。"
@@ -468,7 +480,12 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
 
     fun removeBook(id: String) = work { repository.removeBook(id) }
     fun removeBooks(ids: List<String>) = work { repository.removeBooks(ids) }
-    fun restoreShelf(ids: List<String>) = work { repository.restoreShelf(ids) }
+    /** 恢复在架状态后才补取封面，不把封面网络错误当成恢复失败。 */
+    fun restoreShelf(ids: List<String>) = work {
+        val offShelf = library.value.file.books.filter { it.id in ids && !it.inShelf }.mapTo(hashSetOf()) { it.id }
+        repository.restoreShelf(ids)
+        library.value.file.books.filter { it.id in offShelf }.forEach(::fetchShelfCover)
+    }
     fun setPinned(ids: List<String>, pinned: Boolean) = work { repository.setPinned(ids, pinned) }
 
     fun setFinished(id: String, finished: Boolean) = work { repository.setFinished(id, finished) }
@@ -592,7 +609,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     fun updateSettings(settings: ReaderSettings) = work { repository.updateSettings(settings) }
 
     fun setGrid(grid: Boolean) = work { repository.setShelfGrid(grid) }
-    /** 在跟随系统、白天、夜晚之间切换外观；阅读纸色单独保存，不随外观改变。 */
+    /** 在跟随系统、白天、夜晚之间切换外观，不改写手选纸色。 */
     fun setAppearance(mode: String) = work { repository.setAppearance(mode) }
     fun setShelfFilter(filter: String) = work { repository.setShelfFilter(filter) }
     fun setShelfSort(sort: String) = work { repository.setShelfSort(sort) }
@@ -777,7 +794,27 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     fun removeSearchHistory(keyword: String) = work { repository.removeSearchHistory(keyword) }
 
     internal suspend fun previewRemote(hit: SearchHit): Book = repository.preview(hit)
-    internal suspend fun addRemote(book: Book): Book = repository.addPreview(book)
+    /** 先完成入架，详情页或阅读器不等待封面下载。 */
+    internal suspend fun addRemote(book: Book): Book {
+        val (saved, added) = repository.addPreview(book)
+        if (added) fetchShelfCover(saved)
+        return saved
+    }
+
+    private fun fetchShelfCover(book: Book) {
+        if (book.pendingShelfCoverUrl() == null) return
+        viewModelScope.launch {
+            shelfCoverRequests.withPermit {
+                try {
+                    repository.fetchShelfCover(book)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // 封面是可选内容，失败时继续使用现有的排版封面，不打断阅读。
+                }
+            }
+        }
+    }
     internal fun refreshCover(book: Book) = work {
         repository.refreshCover(book)
         message = "封面已刷新。"

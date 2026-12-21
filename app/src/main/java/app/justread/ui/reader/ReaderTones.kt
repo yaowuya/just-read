@@ -26,7 +26,7 @@ data class ReaderTones(
     val selection: Color get() = Color(0x468B9078)
 }
 
-/** 由保存的纸色解析正文和工具栏颜色，未识别的纸色沿用暖纸的底色和字色。 */
+/** 由纸色标识解析正文与工具栏颜色，未识别的纸色沿用暖纸的底色和字色。 */
 fun readerTones(theme: String): ReaderTones {
     val palette = paletteOf(theme)
     val paper = Color(palette.background)

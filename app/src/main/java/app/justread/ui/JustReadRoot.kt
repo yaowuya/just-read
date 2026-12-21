@@ -4,11 +4,10 @@ import androidx.activity.compose.LocalActivity
 import android.net.Uri
 import android.os.Build
 import androidx.compose.animation.AnimatedContentTransitionScope
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.AnimatedContentTransitionScope.SlideDirection
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.WindowInsets
@@ -34,6 +33,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -60,10 +60,16 @@ import app.justread.ui.theme.JustReadTheme
 import app.justread.ui.theme.LocalNarrowLayout
 import app.justread.ui.theme.NarrowBreakpoint
 
-private const val ReaderReturnDurationMs = 200
-private const val ReaderReturnFadeMs = 140
+private const val PageSlideMillis = 200
+private const val PageFadeMillis = 140
 
-/** 书架与发现共用搜索页，启动只读取当前用户的书库。阅读页的系统栏图标与保存的纸色配对。 */
+private fun AnimatedContentTransitionScope<NavBackStackEntry>.pageEnter(direction: SlideDirection) =
+    slideIntoContainer(direction, tween(PageSlideMillis)) + fadeIn(tween(PageFadeMillis))
+
+private fun AnimatedContentTransitionScope<NavBackStackEntry>.pageExit(direction: SlideDirection) =
+    slideOutOfContainer(direction, tween(PageSlideMillis)) + fadeOut(tween(PageFadeMillis))
+
+/** 书架与发现共用搜索页，完整页面统一进退场。阅读页的系统栏图标与实际显示的纸色配对。 */
 @Composable
 fun JustReadRoot(model: LibraryViewModel) {
     val snapshot by model.library.collectAsStateWithLifecycle()
@@ -73,8 +79,9 @@ fun JustReadRoot(model: LibraryViewModel) {
         val snackbar = remember { SnackbarHostState() }
         val message = model.message
         val reader = route?.destination?.route?.startsWith("reader/") == true
-        val readerPalette = if (reader) paletteOf(snapshot.file.settings.theme) else null
-        val darkBars = readerPalette?.dark ?: isNight()
+        val appNight = isNight()
+        val readerPalette = if (reader) paletteOf(snapshot.file.settings.displayedPaper(appNight)) else null
+        val darkBars = readerPalette?.dark ?: appNight
         val barBackground = readerPalette?.background?.toInt() ?: MaterialTheme.colorScheme.background.toArgb()
         val window = LocalActivity.current?.window
         // Activity 会在系统明暗变化时重设系统栏，即使当前外观固定，也要恢复这里的图标对比度。
@@ -127,41 +134,15 @@ fun JustReadRoot(model: LibraryViewModel) {
                     NavHost(
                         navController = nav,
                         startDestination = "shell",
-                        predictivePopEnterTransition = { _ ->
-                            if (initialState.destination.route?.startsWith("reader/") == true) {
-                                slideIntoContainer(
-                                    AnimatedContentTransitionScope.SlideDirection.End,
-                                    tween(ReaderReturnDurationMs),
-                                ) + fadeIn(tween(ReaderReturnFadeMs))
-                            } else {
-                                // 其他页面沿用 NavHost 的默认预测返回入场。
-                                fadeIn(spring(stiffness = 1600f))
-                            }
-                        },
-                        predictivePopExitTransition = { _ ->
-                            if (initialState.destination.route?.startsWith("reader/") == true) {
-                                slideOutOfContainer(
-                                    AnimatedContentTransitionScope.SlideDirection.End,
-                                    tween(ReaderReturnDurationMs),
-                                ) + fadeOut(tween(ReaderReturnFadeMs))
-                            } else {
-                                // 其他页面沿用 NavHost 的默认预测返回退场。
-                                scaleOut(targetScale = 0.7f)
-                            }
-                        },
+                        enterTransition = { pageEnter(SlideDirection.Start) },
+                        exitTransition = { pageExit(SlideDirection.Start) },
+                        popEnterTransition = { pageEnter(SlideDirection.End) },
+                        popExitTransition = { pageExit(SlideDirection.End) },
+                        // 预测返回与点击返回沿同一方向滑移，取消手势时也不改变页面尺寸。
+                        predictivePopEnterTransition = { _ -> pageEnter(SlideDirection.End) },
+                        predictivePopExitTransition = { _ -> pageExit(SlideDirection.End) },
                     ) {
-                        composable("shell",
-                            exitTransition = {
-                                if (targetState.destination.route?.startsWith("reader/") == true) {
-                                    slideOutOfContainer(AnimatedContentTransitionScope.SlideDirection.Start, tween(320)) + fadeOut(tween(220))
-                                } else fadeOut(tween(700))
-                            },
-                            popEnterTransition = {
-                                if (initialState.destination.route?.startsWith("reader/") == true) {
-                                    slideIntoContainer(AnimatedContentTransitionScope.SlideDirection.End, tween(ReaderReturnDurationMs)) + fadeIn(tween(ReaderReturnFadeMs))
-                                } else fadeIn(tween(700))
-                            },
-                        ) {
+                        composable("shell") {
                             ShellScreen(model,
                                 onImport = { nav.navigate("import") },
                                 onSources = { nav.navigate("sources") },
@@ -193,20 +174,7 @@ fun JustReadRoot(model: LibraryViewModel) {
                             navArgument("chapter") { type = NavType.IntType },
                             navArgument("paragraph") { type = NavType.IntType },
                             navArgument("offset") { type = NavType.IntType },
-                        ),
-                            enterTransition = {
-                                slideIntoContainer(AnimatedContentTransitionScope.SlideDirection.Start, tween(320)) + fadeIn(tween(220))
-                            },
-                            exitTransition = {
-                                slideOutOfContainer(AnimatedContentTransitionScope.SlideDirection.Start, tween(320)) + fadeOut(tween(220))
-                            },
-                            popEnterTransition = {
-                                slideIntoContainer(AnimatedContentTransitionScope.SlideDirection.End, tween(320)) + fadeIn(tween(220))
-                            },
-                            popExitTransition = {
-                                slideOutOfContainer(AnimatedContentTransitionScope.SlideDirection.End, tween(ReaderReturnDurationMs)) + fadeOut(tween(ReaderReturnFadeMs))
-                            },
-                        ) { entry ->
+                        )) { entry ->
                             ReaderScreen(model,
                                 bookId = entry.arguments?.getString("bookId").orEmpty(),
                                 initialChapter = entry.arguments?.getInt("chapter") ?: -1,

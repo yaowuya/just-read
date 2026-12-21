@@ -130,6 +130,7 @@ import app.justread.reader.readerPageProgress
 import app.justread.reader.scrollSlices
 import app.justread.text.TextRules
 import app.justread.ui.LibraryViewModel
+import app.justread.ui.isNight
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -170,7 +171,7 @@ private data class PreparedLayout(val layout: LandingLayout, val landing: Chapte
 /** 页缓存只留最近几章的预分页结果：整章段落与切片体积大，不能随已读章节无限累积。 */
 private const val PAGE_CACHE_LIMIT = 5
 
-/** 按书库记录和字符锚点打开正文。保存的纸色决定阅读面，归档版本来自本机记录。 */
+/** 按书库记录和字符锚点打开正文。纸色可随应用切换；切换不改变阅读位置。 */
 @Composable
 fun ReaderScreen(
     model: LibraryViewModel,
@@ -183,7 +184,7 @@ fun ReaderScreen(
 ) {
     val snapshot by model.library.collectAsStateWithLifecycle()
     val settings = snapshot.file.settings
-    val tones = readerTones(settings.theme)
+    val tones = readerTones(settings.displayedPaper(isNight()))
     var switchedId by rememberSaveable(bookId) { mutableStateOf<String?>(null) }
     val activeId = switchedId ?: bookId
     val book = snapshot.file.books.find { it.id == activeId }

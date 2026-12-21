@@ -1,11 +1,11 @@
 package app.justread.ui.screens
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -13,6 +13,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -22,6 +23,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.justread.R
@@ -30,6 +32,7 @@ import app.justread.domain.paletteOf
 import app.justread.ui.GroupRow
 import app.justread.ui.LibraryViewModel
 import app.justread.ui.SegmentedChoice
+import app.justread.ui.isNight
 import java.util.Locale
 
 private val readerThemes = listOf("paper", "white", "light", "sage", "mist", "dark").filter { it in ReaderSettings.THEMES }
@@ -50,6 +53,7 @@ fun ReaderSettingsForm(model: LibraryViewModel) {
     fun update(next: ReaderSettings) = model.updateSettings(next.clamped())
 
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        AutoNightPaperSwitch(settings.autoNightPaper) { update(settings.copy(autoNightPaper = it)) }
         Text("纸色", style = MaterialTheme.typography.labelLarge)
         ChipRow(
             options = readerThemes,
@@ -188,6 +192,12 @@ private fun SettingSlider(
     }
 }
 
+/** 两个排版入口使用同一控件，区分自动夜读和手选纸色。 */
+@Composable
+internal fun AutoNightPaperSwitch(checked: Boolean, onChecked: (Boolean) -> Unit) {
+    SwitchRow("自动切换夜间纸色", checked, "应用进入夜晚时使用夜读纸色，白天恢复手选纸色。", onChecked)
+}
+
 @Composable
 private fun SwitchRow(
     title: String,
@@ -198,7 +208,7 @@ private fun SwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onChecked(!checked) }
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onChecked)
             .padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -208,7 +218,7 @@ private fun SwitchRow(
                 Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        Switch(checked = checked, onCheckedChange = onChecked)
+        Switch(checked = checked, onCheckedChange = null, modifier = Modifier.minimumInteractiveComponentSize())
     }
 }
 
@@ -232,16 +242,22 @@ internal fun SettingsPage(
         PageColumn {
             BusyBar(model.busy)
             SectionLabel("外观")
+            // white/未知旧值没有对应选项，按实际外观回退到跟随系统。
+            val selectedAppearance = appearanceChoices.firstOrNull { it.first == file.appearance } ?: appearanceChoices.first()
             SegmentedChoice(
                 options = appearanceChoices,
-                // white/未知的旧值没有对应选项，回退到跟随系统；light/dark 是新外观的明确选项。
-                selected = appearanceChoices.firstOrNull { it.first == file.appearance } ?: appearanceChoices.first(),
+                selected = selectedAppearance,
                 label = { it.second },
                 onSelect = { model.setAppearance(it.first) },
                 modifier = Modifier.fillMaxWidth(),
             )
+            val appearanceHint = if (selectedAppearance.first == "system") {
+                if (isNight()) "已跟随系统：夜晚。" else "已跟随系统：白天。"
+            } else {
+                "已固定为${selectedAppearance.second}，不随系统切换。"
+            }
             Text(
-                "此处只改变应用外观。阅读纸色在「阅读排版」中单独选择，不随应用或系统明暗切换。",
+                "$appearanceHint 可在「阅读排版」调整纸色是否随应用进入夜间。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

@@ -11,6 +11,7 @@ import app.justread.ui.reader.readerTones
 import app.justread.ui.screens.alreadyOnShelf
 import app.justread.ui.screens.filterSources
 import app.justread.ui.screens.sourceGroups
+import kotlinx.serialization.json.Json
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -54,6 +55,27 @@ class PortRegressionTest {
         assertPaper("sage", 0xFFE7ECE3, 0xFF343B32)
         assertPaper("mist", 0xFFEDF2F5, 0xFF29313A)
         assertPaper("dark", 0xFF20211F, 0xFFD5D6CD)
+    }
+
+    @Test fun existingReaderSettingsTemporarilyUseDarkPaperWhenAppEntersNight() {
+        val saved = Json.decodeFromString<ReaderSettings>("""{"theme":"sage"}""").clamped()
+
+        assertEquals("sage", saved.displayedPaper(appNight = false))
+        val atNight = readerTones(saved.displayedPaper(appNight = true))
+        assertEquals(Color(0xFF20211F), atNight.background)
+        assertEquals(Color(0xFFD5D6CD), atNight.ink)
+        assertEquals("sage", saved.theme)
+        assertEquals("sage", saved.displayedPaper(appNight = false))
+    }
+
+    @Test fun disablingAutomaticNightPaperPersistsAnExplicitPaperChoice() {
+        val fixed = ReaderSettings(theme = "white", autoNightPaper = false)
+        val saved = Json.decodeFromString<ReaderSettings>(Json.encodeToString(fixed)).clamped()
+
+        assertFalse(saved.autoNightPaper)
+        assertEquals("white", saved.displayedPaper(appNight = true))
+        assertEquals("white", saved.displayedPaper(appNight = false))
+        assertEquals("dark", ReaderSettings(theme = "dark").displayedPaper(appNight = false))
     }
 
     @Test fun wrappedDeclarativeSelectorsEvaluateAlternativesWithoutExecutingCode() {

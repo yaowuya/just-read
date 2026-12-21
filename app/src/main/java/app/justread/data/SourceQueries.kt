@@ -64,11 +64,21 @@ internal class SourceQueries(private val http: SourceHttp) {
         val response = fetch(source, book.url ?: error("没有书籍详情地址。"))
         val info = RuleEngine.infoFields(response.text, response.finalUrl, RuleEngine.ruleObject(source.rawJson, "ruleBookInfo"))
         val address = info.coverUrl ?: book.coverUrl ?: error("当前来源未提供封面。")
+        address to downloadCover(source, address)
+    }
+
+    /** 首次入架已有封面地址，不再请求详情；与手动刷新共用校验、限流和解码。 */
+    suspend fun fetchCover(source: BookSource, address: String): ByteArray = runInterruptible(Dispatchers.IO) {
+        downloadCover(source, address)
+    }
+
+    private fun downloadCover(source: BookSource, address: String): ByteArray {
         check(RuleEngine.sameOrigin(source.url, address)) { "封面地址不属于当前书源，保留原封面。" }
         val request = RuleEngine.planRequest(source.url, source.rawJson, address, emptyMap())
         val image = http.execute(request, source.url, RuleEngine.paceMillis(source.rawJson), decodeText = false)
-        check(image.mediaType.startsWith("image/") && decodeCover(image.bytes) != null) { "没有读到有效图片，保留原封面。" }
-        address to image.bytes
+        val bitmap = if (image.mediaType.startsWith("image/")) decodeCover(image.bytes) else null
+        checkNotNull(bitmap) { "没有读到有效图片，保留原封面。" }.recycle()
+        return image.bytes
     }
 
     /** 单书换源可展示已取得的书目或目录。网络请求失败仍交给调用方处理。 */

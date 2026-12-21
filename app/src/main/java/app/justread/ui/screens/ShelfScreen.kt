@@ -290,10 +290,14 @@ internal fun ShelfTab(
                         } else {
                             ShelfHeading(books.size, if (managing) selected.size else null, leaveManagement)
                         }
-                        val resumeChange = changeSession.request
+                        val resumeChange = changeSession.request?.takeIf { changeSession.inBackground }
                         if (!managing && resumeChange != null) {
                             TextActionButton(
-                                label = if (changeSession.searching) "换源查找中 · ${changeSession.status}" else "查看换源结果",
+                                label = when {
+                                    changeSession.searching -> "查看后台换源进度"
+                                    changeSession.stopped -> "继续换源查找"
+                                    else -> "查看换源结果"
+                                },
                                 onClick = { changing = resumeChange.ids },
                             )
                         }
@@ -781,6 +785,8 @@ private fun ShelfFilters(filter: String, managing: Boolean, narrow: Boolean, onF
     }
 }
 
+private val finishedBadgeShape = RoundedCornerShape(topEnd = 6.dp, bottomStart = 6.dp)
+
 @Composable
 private fun ShelfBookItem(
     book: Book,
@@ -800,8 +806,8 @@ private fun ShelfBookItem(
     if (grid) {
         Column(Modifier.padding(bottom = shelfGridRowGap).then(interaction)) {
             ShelfBookCover(book, grid = true, managing = managing, checked = checked)
-            Spacer(Modifier.height(9.dp))
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+            Spacer(Modifier.height(if (managing) 9.dp else 2.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 ShelfBookCaption(book, gap = 5.dp, modifier = Modifier.weight(1f))
                 if (!managing) ShelfBookMore(book, onMore)
             }
@@ -855,6 +861,27 @@ private fun ShelfBookCover(book: Book, grid: Boolean, managing: Boolean, checked
             book, Modifier.fillMaxWidth().alpha(if (managing && !checked) 0.72f else 1f),
             aspectRatio = if (grid) 2f / 2.95f else 58f / 85f,
         )
+        if (!managing && book.finished) {
+            Box(
+                Modifier.align(Alignment.TopEnd)
+                    .clip(finishedBadgeShape)
+                    .background(colors.primary.copy(alpha = 0.92f))
+                    .padding(
+                        horizontal = if (grid) 6.dp else 4.dp,
+                        vertical = if (grid) 2.dp else 1.5.dp,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "读完",
+                    color = colors.onPrimary,
+                    fontSize = if (grid) 10.sp else 9.sp,
+                    lineHeight = if (grid) 13.sp else 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
+        }
         if (managing) {
             val offset = if (grid) Modifier.padding(top = 7.dp, end = 6.dp) else Modifier.offset(x = 7.dp, y = (-2).dp)
             Box(
@@ -881,11 +908,10 @@ private fun ShelfBookCaption(book: Book, gap: Dp, modifier: Modifier = Modifier,
     }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(gap)) {
         Text(caption, style = RowTitleStyle.copy(fontSize = 14.sp, lineHeight = 21.sp), color = colors.onSurface,
-            maxLines = 2, overflow = TextOverflow.Ellipsis)
+            maxLines = 1, overflow = TextOverflow.Clip)
         if (showAuthor && book.author.isNotBlank()) {
             Text(book.author, style = CaptionStyle, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Text(shelfStatus(book).replace(".0%", "%"), style = CaptionStyle.copy(lineHeight = 17.sp), color = colors.onSurfaceVariant)
     }
 }
 

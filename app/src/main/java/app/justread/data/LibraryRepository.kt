@@ -176,12 +176,7 @@ class LibraryRepository(
             val chapter = book.chapters.getOrNull(chapterIndex)
             if (book.id != id || chapter?.id != expectedChapter) book else {
                 val body = readParagraphs(id, chapter.id)
-                val paragraph = paragraphIndex.coerceIn(0, body.lastIndex.coerceAtLeast(0))
-                val character = safeOffset(body.getOrNull(paragraph).orEmpty(), characterOffset)
-                val fraction = if (book.localChapterLengths.isNotEmpty()) body.localFraction(paragraph, character)
-                    else paragraphFraction(body, paragraph, character)
-                book.copy(chapterIndex = chapterIndex, paragraphIndex = paragraph, characterOffset = character,
-                    chapterFraction = fraction, lastOpenedAt = clock())
+                book.withSavedPosition(chapterIndex, paragraphIndex, characterOffset, body, clock())
             }
         })
     }
@@ -318,7 +313,7 @@ class LibraryRepository(
 
     suspend fun setShelfGrid(grid: Boolean) = edit { it.copy(shelfGrid = grid) }
 
-    /** 在跟随系统、白天、夜晚之间切换外观；阅读纸色单独保存，不随外观改变。 */
+    /** 在跟随系统、白天、夜晚之间切换外观，不改写手选纸色。 */
     suspend fun setAppearance(mode: String) = edit { it.withAppearance(mode) }
 
     /** 昵称写入本地索引，与书架及其他阅读数据一起持久化。 */
@@ -472,23 +467,40 @@ class LibraryRepository(
         return file.books.find { it.sourceId == source.url && it.url == hit.bookUrl } ?: queries.catalog(source, hit, clock())
     }
 
-    suspend fun addPreview(candidate: Book): Book = editValue { file ->
+    /** 提交网络书入架，返回保存的书以及本次是否新加入书架。 */
+    internal suspend fun addPreview(candidate: Book): Pair<Book, Boolean> = editValue { file ->
         val ready = file.bookForAddition(candidate) { nextId("net") }
-        insert(file, ready, emptyMap()) to ready
+        val alreadyInShelf = file.books.any { it.id == ready.id && it.inShelf }
+        if (alreadyInShelf) file to (ready to false) else insert(file, ready, emptyMap()) to (ready to true)
     }
 
+    /** 入架后的可选下载。陈旧请求和不再有效的书源不会改写封面。 */
+    internal suspend fun fetchShelfCover(book: Book) {
+        val file = _state.value.file
+        val address = book.pendingShelfCoverUrl() ?: return
+        val source = file.sources.firstOrNull { it.url == book.sourceId && it.enabled } ?: return
+        if (file.books.none { it.acceptsShelfCover(book) }) return
+        val bytes = queries.fetchCover(source, address)
+        saveCover(book, source, address, bytes, automatic = true)
+    }
+
+    /** 手动刷新允许重新解析封面地址；失败时保留当前封面。 */
     suspend fun refreshCover(book: Book) {
         val source = _state.value.file.sources.firstOrNull { it.url == book.sourceId && it.enabled } ?: error("当前书源未启用。")
         val (url, bytes) = queries.refreshCover(source, book)
-        edit { file ->
-            val current = file.books.firstOrNull { it.id == book.id && it.sourceId == source.url && it.url == book.url }
-            check(current != null && source in file.sources) { "书源已变化，请重新刷新。" }
-            val updated = current.copy(coverUrl = url, coverRevision = clock())
-            val target = checkNotNull(coverFile(root, updated))
-            target.baseFile.parentFile?.mkdirs()
-            writeAtomic(target, bytes)
-            file.copy(books = file.books.map { if (it.id == current.id) updated else it })
-        }
+        saveCover(book, source, url, bytes, automatic = false)
+    }
+
+    private suspend fun saveCover(book: Book, source: BookSource, url: String, bytes: ByteArray, automatic: Boolean) = edit { file ->
+        val current = file.books.firstOrNull { it.id == book.id && it.sourceId == source.url && it.url == book.url }
+        val enabled = file.sources.any { it.url == source.url && it.enabled && it.rawJson == source.rawJson }
+        if (automatic && (current?.acceptsShelfCover(book) != true || !enabled)) return@edit file
+        check(current != null && enabled) { "书源或书籍已变化，请重新刷新。" }
+        val updated = current.copy(coverUrl = url, coverRevision = maxOf(clock(), current.coverRevision + 1, 1))
+        val target = checkNotNull(coverFile(root, updated))
+        target.baseFile.parentFile?.mkdirs()
+        writeAtomic(target, bytes)
+        file.copy(books = file.books.map { if (it.id == current.id) updated else it })
     }
 
     suspend fun record(book: Book, chapterIndex: Int, type: String) = edit { file ->
@@ -660,6 +672,23 @@ class LibraryRepository(
         )?.book
     }
 
+    /** 缓存目录仅用于选源展示；应用时只重载选中的来源，取得最新目录和规则变量。 */
+    internal suspend fun reloadSourceCandidate(original: Book, cached: Candidate, checkAuthor: Boolean): Candidate {
+        val source = _state.value.file.sources.firstOrNull {
+            it.enabled && it.url == cached.source.url && it.rawJson == cached.source.rawJson && it.searchUrl == cached.source.searchUrl
+        } ?: error("目标书源已变化，请重新查找。")
+        val prior = cached.book
+        val url = prior.url ?: error("书籍地址已失效，请重新查找。")
+        val hit = SearchHit(source.url, source.name, prior.title, prior.author, url, prior.description,
+            prior.coverUrl, prior.category, prior.wordCount, prior.latestChapter)
+        val loaded = queries.catalog(source, hit, clock(), allowMetadataOnly = true)
+        val author = original.author.matchKey()
+        check(loaded.title.matchKey() == original.title.matchKey() && (!checkAuthor || author.isEmpty() || loaded.author.matchKey().contains(author))) {
+            "书籍信息已变化，请重新查找。"
+        }
+        return Candidate(source, loaded)
+    }
+
     /** 校验目标正文并提交换源；低置信时等待用户确认，拒绝或取消均不进入写入阶段。 */
     internal suspend fun applyChange(original: Book, picked: Candidate, mode: String,
         options: app.justread.domain.ChangeSourceSettings, confirm: ConfirmChapter,
@@ -741,6 +770,7 @@ class LibraryRepository(
                     insert(file, copy, mapOf(target.id to fetched))
                 }
                 else -> {
+                    val hasLocalCover = current.coverRevision != 0L && coverFile(root, current)?.baseFile?.isFile == true
                     val updated = file.rebindBook(
                         current,
                         candidate,
@@ -748,6 +778,7 @@ class LibraryRepository(
                         fetched,
                         mapped,
                         options,
+                        hasLocalCover = hasLocalCover,
                         onUnmigrated = { unmigratedMarks = it },
                     )
                     if (!options.deleteCachedChapters) writeParagraphs(current.id, target.id, fetched)
@@ -767,7 +798,7 @@ class LibraryRepository(
         }
     }
 
-    /** 仅切换本机已有的归档目录和正文，保留原来的进度分母与书籍归属。 */
+    /** 仅切换本机已有的归档目录和正文，保留原来的进度分母与书籍归属；若新目录有新增可读尾章则撤销完读标记。 */
     suspend fun switchArchive(bookId: String, variantId: String, confirm: ConfirmChapter): Book? = withContext(Dispatchers.IO) {
         val snapshot = _state.value
         val original = snapshot.file.books.find { it.id == bookId } ?: error("找不到这本书。")
@@ -782,7 +813,9 @@ class LibraryRepository(
             val updated = edition.copy(id = bookId, tocCount = original.tocCount, addedAt = original.addedAt,
                 chapterIndex = index, paragraphIndex = mapped.first, characterOffset = mapped.second,
                 chapterFraction = paragraphFraction(body, mapped.first, mapped.second), lastOpenedAt = original.lastOpenedAt,
-                pinned = original.pinned, groupIds = original.groupIds, finished = original.finished, inShelf = true,
+                pinned = original.pinned, groupIds = original.groupIds,
+                finished = original.finished && !hasNewReadableTail(original, edition, index) { !it.volume && !it.locked },
+                inShelf = true,
                 sourceVariables = emptyMap())
             val oldChapter = original.chapters.getOrNull(original.chapterIndex)
             val rebound = if (oldChapter == null) {
@@ -1119,18 +1152,44 @@ class LibraryRepository(
         return MessageDigest.getInstance("SHA-256").digest(id.toByteArray()).joinToString("") { "%02x".format(it) }
     }
 
-    private fun safeOffset(text: String, offset: Int): Int {
-        val limit = offset.coerceIn(0, text.length)
-        return if (limit in 1 until text.length && text[limit].isLowSurrogate() && text[limit - 1].isHighSurrogate()) limit - 1 else limit
-    }
-
-    private fun paragraphFraction(body: List<String>, paragraph: Int, character: Int): Float {
-        val size = body.sumOf { it.length }.coerceAtLeast(1)
-        return ((body.take(paragraph).sumOf { it.length } + character).toFloat() / size).coerceIn(0f, 1f)
-    }
-
     private fun nextId(prefix: String): String {
         sequence += 1
         return "$prefix-${clock()}-$sequence"
     }
+}
+
+/**
+ * 保存收敛后的段落与 UTF-16 字符锚点及章内进度比例；
+ * 当已标完读的书向后翻到新章节（`chapterIndex > this.chapterIndex`）时撤销 `finished`，
+ * 以便历史遗留或跨源后新增章节的书继续阅读时自动恢复正常进度；停留或回翻旧章保留完读状态。
+ */
+internal fun Book.withSavedPosition(
+    chapterIndex: Int,
+    paragraphIndex: Int,
+    characterOffset: Int,
+    body: List<String>,
+    now: Long,
+): Book {
+    val paragraph = paragraphIndex.coerceIn(0, body.lastIndex.coerceAtLeast(0))
+    val character = safeOffset(body.getOrNull(paragraph).orEmpty(), characterOffset)
+    val fraction = if (localChapterLengths.isNotEmpty()) body.localFraction(paragraph, character)
+        else paragraphFraction(body, paragraph, character)
+    return copy(
+        chapterIndex = chapterIndex,
+        paragraphIndex = paragraph,
+        characterOffset = character,
+        chapterFraction = fraction,
+        lastOpenedAt = now,
+        finished = finished && chapterIndex <= this.chapterIndex,
+    )
+}
+
+private fun safeOffset(text: String, offset: Int): Int {
+    val limit = offset.coerceIn(0, text.length)
+    return if (limit in 1 until text.length && text[limit].isLowSurrogate() && text[limit - 1].isHighSurrogate()) limit - 1 else limit
+}
+
+private fun paragraphFraction(body: List<String>, paragraph: Int, character: Int): Float {
+    val size = body.sumOf { it.length }.coerceAtLeast(1)
+    return ((body.take(paragraph).sumOf { it.length } + character).toFloat() / size).coerceIn(0f, 1f)
 }
