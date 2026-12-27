@@ -91,12 +91,15 @@ class LibraryRepository(
     private val http: SourceHttp = SourceHttp(),
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
-    private val root = File(context.filesDir, "library").apply { mkdirs() }
+    // Application 在主线程创建仓库。等 load() 进入 IO 后再访问目录，创建失败允许重试。
+    private val root by lazy {
+        File(checkNotNull(context.filesDir), "library").apply { check(mkdirs() || isDirectory) }
+    }
     private val connectivity: ConnectivityManager? = context.getSystemService(ConnectivityManager::class.java)
     private val mutex = Mutex()
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = false }
     private val queries = SourceQueries(http)
-    private val store = LibraryStore(root)
+    private val store by lazy { LibraryStore(root) }
     private val chapterLoads = Array(64) { Mutex() }
     private val _state = MutableStateFlow(LibrarySnapshot())
     val state: StateFlow<LibrarySnapshot> = _state.asStateFlow()

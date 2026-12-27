@@ -56,13 +56,50 @@ fun readingProgress(
     return ReadingProgress(percent, index, total, fraction, estimated)
 }
 
-/** Local full text uses character weight. Partial catalogs always keep their stable TOC denominator. */
+/** 只有完整本地书可以按字数加权。目录不全或章长异常时交回原有的章节估算。 */
+private val Book.hasLocalLengths: Boolean
+    get() = !remote && localChapterLengths.isNotEmpty() &&
+        localChapterLengths.size == chapters.size && tocCount <= chapters.size
+
+private fun weightedProgress(before: Long, length: Long, total: Long, fraction: Float): Float =
+    ((before + fraction.coerceIn(0f, 1f) * length) / total).coerceIn(0f, 1f)
+
+/** 书架和详情只取一次进度：同一趟检查章长并累计，不复制前面的章节或为每本书保留索引。 */
 fun Book.localProgress(chapter: Int, fraction: Float): Float? {
-    if (remote || localChapterLengths.size != chapters.size || chapter !in localChapterLengths.indices ||
-        tocCount > chapters.size || localChapterLengths.any { it <= 0 }) return null
-    val size = localChapterLengths.sumOf { it.toLong() }
-    val before = localChapterLengths.take(chapter).sumOf { it.toLong() }
-    return ((before + fraction.coerceIn(0f, 1f) * localChapterLengths[chapter]) / size).coerceIn(0f, 1f)
+    if (!hasLocalLengths || chapter !in localChapterLengths.indices) return null
+    var total = 0L
+    var before = 0L
+    var length = 0L
+    localChapterLengths.forEachIndexed { index, count ->
+        if (count <= 0) return null
+        if (index == chapter) {
+            before = total
+            length = count.toLong()
+        }
+        total += count
+    }
+    return weightedProgress(before, length, total, fraction)
+}
+
+/** 阅读时按章长表建一次前缀和，滑动、翻页和跳章只查两个端点。 */
+internal class LocalProgressIndex private constructor(private val starts: LongArray) {
+    companion object {
+        fun from(book: Book): LocalProgressIndex? {
+            if (book.finished || !book.hasLocalLengths) return null
+            val starts = LongArray(book.localChapterLengths.size + 1)
+            book.localChapterLengths.forEachIndexed { index, count ->
+                if (count <= 0) return null
+                starts[index + 1] = starts[index] + count
+            }
+            return LocalProgressIndex(starts)
+        }
+    }
+
+    fun progress(chapter: Int, fraction: Float): Float? {
+        if (chapter !in 0 until starts.lastIndex) return null
+        val before = starts[chapter]
+        return weightedProgress(before, starts[chapter + 1] - before, starts.last(), fraction)
+    }
 }
 
 internal fun List<String>.textLength(): Int = sumOf { it.length } + 2 * (size - 1).coerceAtLeast(0)

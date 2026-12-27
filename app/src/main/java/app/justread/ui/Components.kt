@@ -260,11 +260,12 @@ fun progressInBook(book: Book): Float {
     return ((book.chapterIndex + withinChapter.coerceIn(0f, 1f)) / catalogCount).coerceIn(0f, 1f)
 }
 
-fun shelfStatus(book: Book): String = when {
+/** 续读卡可直接复用进度条的数值，避免为文字再扫描一次目录。 */
+fun shelfStatus(book: Book, progress: Float? = null): String = when {
     book.metadataOnly -> "已收录目录"
     book.finished -> "已读完"
     book.lastOpenedAt == null -> "还未开始"
-    else -> "已读 ${String.format(Locale.ROOT, "%.1f", progressInBook(book) * 100)}%"
+    else -> "已读 ${String.format(Locale.ROOT, "%.1f", (progress ?: progressInBook(book)) * 100)}%"
 }
 
 /** 书架列表行（`.as-list .book-card`）：58×85 书封、书名、作者、阅读状态和箭头。 */

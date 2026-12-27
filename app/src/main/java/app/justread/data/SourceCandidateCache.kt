@@ -21,11 +21,22 @@ import java.security.MessageDigest
 
 /** Recent all-source scans, separate from the library and backups. A broken cache is a cache miss. */
 @OptIn(ExperimentalSerializationApi::class)
-internal class SourceCandidateCache(private val directory: File) {
+internal class SourceCandidateCache(resolveDirectory: () -> File) {
+    // cacheDir 也可能触发文件系统访问；由第一次 IO 读写解析，而非启动时在主线程获取。
+    private val directory by lazy {
+        try {
+            resolveDirectory()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // 缓存目录不可用时仍可正常查找和在本次会话内复用结果。
+            null
+        }
+    }
     private val json = Json { ignoreUnknownKeys = true; maxNestingDepth = 16 }
 
     suspend fun read(book: Book, checkAuthor: Boolean, sources: List<BookSource>): SourceChange? = withContext(Dispatchers.IO) {
-        val file = entry(book, checkAuthor)
+        val file = directory?.entry(book, checkAuthor) ?: return@withContext null
         if (file.length() !in 1L..MaxBytes) return@withContext null
         val snapshot = try {
             file.inputStream().buffered().use { json.decodeFromStream<Snapshot>(it) }
@@ -44,9 +55,10 @@ internal class SourceCandidateCache(private val directory: File) {
     }
 
     suspend fun write(row: SourceChange, checkAuthor: Boolean) = withContext(Dispatchers.IO) {
-        directory.mkdirs()
-        val file = entry(row.book, checkAuthor)
-        val temp = try { File.createTempFile("scan-", ".pending", directory) } catch (_: IOException) { return@withContext }
+        val folder = directory ?: return@withContext
+        folder.mkdirs()
+        val file = folder.entry(row.book, checkAuthor)
+        val temp = try { File.createTempFile("scan-", ".pending", folder) } catch (_: IOException) { return@withContext }
         try {
             val snapshot = Snapshot(row.failures, row.candidates.map { candidate ->
                 // Keep the catalog for remapping another chapter; do not duplicate source rules or their session variables.
@@ -56,7 +68,7 @@ internal class SourceCandidateCache(private val directory: File) {
             temp.outputStream().buffered().use { json.encodeToStream(snapshot, LimitedOutput(it)) }
             currentCoroutineContext().ensureActive()
             Files.move(temp.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
-            directory.listFiles { _, name -> name.endsWith(".json") }?.sortedByDescending(File::lastModified)
+            folder.listFiles { _, name -> name.endsWith(".json") }?.sortedByDescending(File::lastModified)
                 ?.drop(MaxEntries)?.forEach { it.delete() }
         } catch (_: IOException) {
             // Keep the last complete file when storage is full or the result exceeds the cache budget.
@@ -65,9 +77,9 @@ internal class SourceCandidateCache(private val directory: File) {
         }
     }
 
-    private fun entry(book: Book, checkAuthor: Boolean): File {
+    private fun File.entry(book: Book, checkAuthor: Boolean): File {
         val author = if (checkAuthor) book.author.matchKey() else ""
-        return File(directory, "${digest("${book.id}\u0000${book.title.matchKey()}\u0000$checkAuthor\u0000$author")}.json")
+        return File(this, "${digest("${book.id}\u0000${book.title.matchKey()}\u0000$checkAuthor\u0000$author")}.json")
     }
 
     @Serializable

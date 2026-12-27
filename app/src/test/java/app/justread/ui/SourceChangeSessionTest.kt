@@ -314,6 +314,32 @@ class SourceChangeSessionTest {
         assertTrue(session.preview?.singleOrNull()?.candidates.orEmpty().isEmpty())
     }
 
+    @Test fun candidateDirectoryIsOnlyResolvedOnFirstCacheAccess() = runTest {
+        val folder = temp.newFolder()
+        var lookups = 0
+        val cache = SourceCandidateCache { lookups++; folder }
+        assertEquals(0, lookups)
+        assertNull(cache.read(book, false, emptyList()))
+        cache.write(SourceChange(book, emptyList()), false)
+        assertEquals(1, lookups)
+    }
+
+    @Test fun unavailableDirectoryIsACacheMissAndDoesNotBlockSourceChanges() = runTest {
+        val disk = SourceCandidateCache { throw IllegalStateException("目录暂不可用") }
+        assertNull(disk.read(book, false, emptyList()))
+        disk.write(SourceChange(book, emptyList()), false)
+        val session = kotlinx.coroutines.coroutineScope {
+            val scan = SourceChangeSession(this, disk) { _, _, _, _, onSourceDone ->
+                onSourceDone(url("active"), false)
+                listOf(change("active"))
+            }
+            scan.open(request("active").copy(allSources = true), book, listOf(source("active")))
+            scan
+        }
+        assertFalse(session.fromCache)
+        assertEquals("active", session.preview?.singleOrNull()?.candidates?.singleOrNull()?.source?.name)
+    }
+
     @Test fun openingWithDiskCacheRebindsSourcesWithoutDispatchingANewScan() = runTest {
         val folder = temp.newFolder()
         val search = request("disabled", "edited", "active").copy(allSources = true)
@@ -321,9 +347,9 @@ class SourceChangeSessionTest {
             row.copy(book = row.book.copy(sourceId = row.source.url, url = "${row.source.url}/book", sourceVariables = mapOf("local" to "value")))
         }
         val stale = listOf("disabled", "edited").map { name -> candidate(name).let { it.copy(book = it.book.copy(sourceId = it.source.url)) } }
-        SourceCandidateCache(folder).write(SourceChange(book, stale + valid), checkAuthor = false)
+        SourceCandidateCache { folder }.write(SourceChange(book, stale + valid), checkAuthor = false)
 
-        val session = SourceChangeSession(this, SourceCandidateCache(folder)) { _, _, _, _, _ ->
+        val session = SourceChangeSession(this, SourceCandidateCache { folder }) { _, _, _, _, _ ->
             error("Opening saved candidates must not scan sources again")
         }
         val sources = listOf(source("disabled").copy(enabled = false), source("edited").copy(rawJson = "{\"rule\":1}"), source("active").copy(name = "已改名"))
@@ -339,7 +365,7 @@ class SourceChangeSessionTest {
 
     @Test fun corruptedDiskCacheFallsBackToFirstSearch() = runTest {
         val folder = temp.newFolder()
-        val disk = SourceCandidateCache(folder)
+        val disk = SourceCandidateCache { folder }
         val search = request("active").copy(allSources = true)
         disk.write(SourceChange(book, emptyList()), checkAuthor = false)
         checkNotNull(folder.listFiles()).single().writeText("{truncated")

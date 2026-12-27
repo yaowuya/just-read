@@ -51,6 +51,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.justread.importing.documentInfo
 import app.justread.ui.LibraryViewModel
 import app.justread.ui.PrimaryButton
 import app.justread.ui.SegmentedChoice

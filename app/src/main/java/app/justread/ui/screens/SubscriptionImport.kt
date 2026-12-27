@@ -34,6 +34,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import app.justread.domain.LibraryFile
 import app.justread.domain.SubscriptionDef
+import app.justread.importing.documentInfo
 import app.justread.rss.SubscriptionDefinitions
 import app.justread.rss.SubscriptionPreview
 import app.justread.text.TextRules
