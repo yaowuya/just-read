@@ -63,6 +63,7 @@ class FlowContractTest {
         assertEquals(120, restored?.tocCount)
         assertEquals(1, restored?.chapterIndex)
         assertEquals(primary.archiveKey, restoreArchiveEdition(primary.copy(lastOpenedAt = 600), alternate, saved)?.archiveKey)
+        assertEquals("旧书札记", restoreArchiveEdition(primary.copy(lastOpenedAt = 600), alternate.copy(remark = "旧书札记"), saved)?.remark)
         assertNull(restoreArchiveEdition(primary, alternate, saved + (origin.key to listOf("改写的原文"))))
         assertNull(restoreArchiveEdition(primary, alternate.copy(archiveKey = "unknown"), saved))
         assertEquals(alternate, restoreArchiveEdition(null, alternate, saved))

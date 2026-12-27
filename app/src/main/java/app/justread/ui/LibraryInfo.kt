@@ -20,8 +20,24 @@ import app.justread.R
 import app.justread.domain.ActivityEntry
 import app.justread.ui.theme.bodyGutter
 
-internal fun estimatedReadingMinutes(entries: List<ActivityEntry>): Long = entries.map { it.at }.sorted()
-    .zipWithNext().sumOf { (start, end) -> (end - start).takeIf { it in 1..1_800_000L } ?: 0L } / 60_000L
+/** 与书库写入和恢复时的保留上限一致。 */
+internal const val READING_HISTORY_LIMIT = 200
+
+/** 先确定最近的足迹，再做书籍、日期或事件筛选，确保各入口的统计范围一致。 */
+internal fun recentReadingEntries(entries: List<ActivityEntry>): List<ActivityEntry> =
+    entries.sortedByDescending { it.at }.take(READING_HISTORY_LIMIT)
+
+/** null 表示没有可用的前台计时。打开即退出的 0 毫秒仍是一次计时。 */
+internal fun measuredReadingMillis(entries: List<ActivityEntry>): Long? =
+    entries.mapNotNull { it.durationMillis }.takeIf { it.isNotEmpty() }?.sum()
+
+/** 「我的」只在全部足迹都来自旧版时沿用相邻间隔估时，避免将暂停时间重复计入。 */
+internal fun estimatedReadingMinutes(entries: List<ActivityEntry>): Long {
+    val recent = recentReadingEntries(entries)
+    val millis = measuredReadingMillis(recent) ?: recent.zipWithNext()
+        .sumOf { (end, start) -> (end.at - start.at).takeIf { it in 1..1_800_000L } ?: 0L }
+    return millis / 60_000L
+}
 
 @Composable
 internal fun OfflineLibrary(model: LibraryViewModel, onBack: () -> Unit, onBook: (String) -> Unit) {
@@ -58,7 +74,11 @@ internal fun AboutReading(onBack: () -> Unit) {
             }
             item {
                 SectionTitle("阅读数据")
-                Text("书架、阅读进度和笔记保存在设备上。可从「备份与同步」导出备份。阅读分钟按最近阅读记录估算。", Modifier.padding(top = 6.dp))
+                Text(
+                    "书架、阅读进度和笔记保存在设备上，可从「备份与同步」导出。阅读时长按最近 $READING_HISTORY_LIMIT 条足迹中正文在前台的时间累计。" +
+                        "只有旧版足迹时，按相邻足迹的间隔估算总时长。",
+                    Modifier.padding(top = 6.dp),
+                )
             }
             item {
                 SectionTitle("只看书")

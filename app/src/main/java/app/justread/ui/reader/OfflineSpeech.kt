@@ -12,6 +12,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import app.justread.reader.SpeechCursor
+import kotlinx.coroutines.CancellationException
 import java.util.Locale
 
 internal enum class SpeechState(val label: String) {
@@ -39,6 +40,9 @@ internal class OfflineSpeech(initial: SpeechCursor) {
     var minutes by mutableIntStateOf(0)
         private set
     val active get() = state == SpeechState.Playing || state == SpeechState.Queued
+
+    /** 仅由本章最后一段有效语音的完成事件触发一次。拖到末尾或重新进入前台不会触发。 */
+    var onChapterFinished: (() -> Unit)? = null
     private var generation = 0
     private val sleep = Runnable { minutes = 0; pause() }
     private val timeout = Runnable {
@@ -83,7 +87,9 @@ internal class OfflineSpeech(initial: SpeechCursor) {
             cursor.range(utteranceId, start)
         }
         override fun onDone(utteranceId: String?) = event(utteranceId) {
-            if (cursor.complete(utteranceId)) next()
+            if (!cursor.complete(utteranceId)) return@event
+            next()
+            if (state == SpeechState.Done) onChapterFinished?.invoke()
         }
         override fun onStop(utteranceId: String?, interrupted: Boolean) = event(utteranceId) { pause() }
         @Deprecated("Required by Android's TTS listener")
@@ -108,7 +114,7 @@ internal class OfflineSpeech(initial: SpeechCursor) {
     private fun next() {
         main.removeCallbacks(timeout)
         while (true) {
-            val part = cursor.start() ?: break
+            val part = cursor.startParagraph() ?: break
             if (part.text.isBlank()) {
                 cursor.complete(part.id)
                 continue
@@ -125,8 +131,9 @@ internal class OfflineSpeech(initial: SpeechCursor) {
 
     private fun fail() { pause(); state = SpeechState.Failed }
 
+    /** 同时撤销正在加载的切章，即使此刻引擎已读完上一章。 */
     fun pause() {
-        generation++ // revoke a pending chapter change's permission to resume
+        generation++
         if (!active) return
         main.removeCallbacks(timeout)
         cursor.pause()
@@ -150,20 +157,27 @@ internal class OfflineSpeech(initial: SpeechCursor) {
         if (duration > 0) main.postDelayed(sleep, duration * 60_000L)
     }
 
+    /**
+     * 只有加载期间未暂停的请求可以交接游标。定时、退到后台或关闭时取消整个交接，
+     * 使调用方也不会把失效的目标记为已选章节或重新开始朗读。
+     */
     suspend fun changeChapter(load: suspend () -> SpeechCursor) {
+        if (closed) throw CancellationException()
         val resume = active
         pause()
         val token = generation
         val chapter = load()
-        if (closed) return
+        if (token != generation) throw CancellationException()
         cursor = chapter
         if (voice != null) state = SpeechState.Ready
-        if (resume && token == generation) play()
+        if (resume) play()
     }
 
+    /** 弹窗退出后丢弃回调和计时任务，重复关闭不会再次操作系统引擎。 */
     fun close() {
         if (closed) return
         closed = true
+        onChapterFinished = null
         pause()
         main.removeCallbacksAndMessages(null)
         runCatching { engine?.shutdown() }

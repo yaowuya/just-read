@@ -55,6 +55,7 @@ private fun BackupPayload.validateBooks(groupIds: Set<String>): Map<String, Map<
     var paragraphs = 0
     return books.associate { book ->
         check(!book.remote && book.coverUrl == null && book.title.isNotBlank()) { "备份只能包含本地书籍。" }
+        check(validBookRemark(book.remark)) { "备份中的书籍备注无效。" }
         check(book.groupIds.size <= groupIds.size && book.groupIds.all { it in groupIds } &&
             book.groupIds.toSet().size == book.groupIds.size) { "备份书籍分组引用无效。" }
         val catalog = book.chapters.indexById("章节", MAX_CHAPTERS_PER_BOOK) { it.id }.toMutableMap()
@@ -163,8 +164,15 @@ private fun BackupPayload.validateMarks(byId: Map<String, Book>, catalogs: Map<S
 private fun BackupPayload.validateActivities(byId: Map<String, Book>, catalogs: Map<String, Map<String, ChapterMeta>>) {
     activities.indexById("阅读记录", 200) { it.id }
     for (entry in activities) {
+        check(entry.durationMillis == null || entry.durationMillis in 0..MAX_READING_DAY_MS) { "备份中的阅读时长无效。" }
+        check(entry.continuedFrom == null || (entry.continuedFrom.length in 1..512 && entry.continuedFrom != entry.id)) {
+            "备份中的跨日足迹无效。"
+        }
         val book = byId[entry.bookId] ?: error("备份阅读记录引用了不存在的书籍。")
-        check(entry.sourceId == book.sourceId && book.boundChapter(entry.chapterIndex, entry.chapterId, catalogs.getValue(book.id)) != null) {
+        val chapter = book.boundChapter(entry.chapterIndex, entry.chapterId, catalogs.getValue(book.id))
+        // 旧足迹按整书来源记载，实测足迹则必须与当章来源严格绑定。
+        check(chapter != null && (entry.sourceId == chapter.sourceOf(book) ||
+            (entry.durationMillis == null && entry.sourceId == book.sourceId))) {
             "备份阅读记录章节无效。"
         }
     }

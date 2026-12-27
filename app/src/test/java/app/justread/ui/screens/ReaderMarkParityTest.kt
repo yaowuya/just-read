@@ -42,6 +42,16 @@ class ReaderMarkParityTest {
     }
 
     @Test
+    fun verifiedJumpReturnsOriginalPositionAfterTrimmingForBothReaderAndNotes() = runTest {
+        val cached = book.copy(chapters = listOf(book.chapters.single().copy(cached = true)))
+        val body = "　 🌱这里写着原文"
+        val range = mark.copy(fingerprint = ReaderMark.fingerprint(body), selectedText = "原文")
+        val file = LibraryFile(books = listOf(cached), marks = listOf(range))
+        val target = verifiedMarkJump(file, range, { _, _ -> listOf(body) }) { file }
+        assertEquals(body.indexOf("原文"), target?.offset)
+    }
+
+    @Test
     fun recheckBeforeJumpRejectsAReplacedMarkOrSourceAndMovedText() = runTest {
         val cached = book.copy(chapters = listOf(book.chapters.single().copy(cached = true)))
         val range = mark.copy(selectedText = "原文")

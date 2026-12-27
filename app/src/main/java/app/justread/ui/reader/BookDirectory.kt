@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -30,6 +31,8 @@ import androidx.compose.material.icons.outlined.Bookmark
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Search
@@ -42,6 +45,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -63,6 +67,8 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -76,8 +82,10 @@ import app.justread.reader.tocFocusRow
 import app.justread.ui.BookCover
 import app.justread.ui.LibraryViewModel
 import app.justread.ui.SearchField
+import app.justread.ui.screens.ChipRow
 import app.justread.ui.screens.NoteRecord
 import app.justread.ui.screens.resolveNoteRecords
+import app.justread.ui.theme.MinTouchTarget
 import app.justread.ui.theme.bodyGutter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -98,24 +106,41 @@ internal fun BookDirectory(
     val colors = MaterialTheme.colorScheme
     val gutter = bodyGutter
     val focus = remember { FocusRequester() }
+    val current = currentChapter?.takeIf { it in book.chapters.indices }
+    val directory = remember(book.chapters) { ChapterDirectory(book.chapters) }
+    var collapsed by remember(directory.volumes) { mutableStateOf(emptySet<Int>()) }
     var query by rememberSaveable { mutableStateOf("") }
+    var filter by remember(current != null) { mutableStateOf(DirectoryFilter.All) }
     var showBookmarks by remember { mutableStateOf(false) }
+    var showJump by rememberSaveable { mutableStateOf(false) }
+    var located by remember { mutableStateOf<Int?>(null) }
     var locate by remember { mutableIntStateOf(0) }
     val descending = file.settings.tocDescending
     val needle = query.trim()
-    val rows = remember(book.chapters, needle, descending) {
-        val filtered = book.chapters.withIndex().filter { it.value.catalogLabel.contains(needle, ignoreCase = true) }
-        if (descending) filtered.asReversed() else filtered
+    val grouped = needle.isEmpty() && filter == DirectoryFilter.All
+    val rows = remember(directory, collapsed, descending, needle, filter, current) {
+        directory.rows(collapsed, descending, needle, filter, current)
     }
-    val focusRow = currentChapter?.let { tocFocusRow(book.chapters.size, it, descending) } ?: 0
+    val target = located ?: current
+    val targetRow = remember(rows, grouped, target) {
+        if (grouped && target != null) rows.indexOf(target) else -1
+    }
+    // 此处已按卷倒排并去掉不可见行，只需沿用原来的两行上下文。
+    val focusRow = tocFocusRow(rows.size, targetRow, descending = false)
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = focusRow)
     val sheetState = rememberBottomSheetState(
         initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
     )
-    LaunchedEffect(needle, descending, locate, showBookmarks) {
-        // 展开后再定位，避免遮住目录末尾附近的第一行。
+    LaunchedEffect(needle, filter, descending, locate, showBookmarks) {
+        if (showBookmarks || rows.isEmpty()) return@LaunchedEffect
+        // 用户折叠单卷时由列表按原下标保持位置，只有主动定位、切换视图才重置滚动。
         snapshotFlow { sheetState.currentValue }.first { it == SheetValue.Expanded }
-        if (!showBookmarks && rows.isNotEmpty()) listState.scrollToItem(if (needle.isEmpty()) focusRow else 0)
+        listState.scrollToItem(focusRow)
+        if (targetRow < 0) return@LaunchedEffect
+        // 小屏或键盘展开时可能放不下两行上下文，优先完整显示目标。
+        val layout = listState.layoutInfo
+        val visible = layout.visibleItemsInfo.any { it.index == targetRow && it.offset + it.size <= layout.viewportEndOffset }
+        if (!visible) listState.scrollToItem(targetRow)
     }
     ModalBottomSheet(
         onDismissRequest = onClose,
@@ -133,9 +158,25 @@ internal fun BookDirectory(
             focusManager.clearFocus()
             keyboard?.hide()
         }
+        fun locateChapter(index: Int) {
+            clearFocus()
+            showBookmarks = false
+            query = ""
+            filter = DirectoryFilter.All
+            collapsed = directory.reveal(collapsed, index)
+            located = index.takeUnless { it == current }
+            locate++
+        }
+        if (showJump) DirectoryJumpDialog(
+            book, directory, allowVolumes,
+            onLocate = { showJump = false; locateChapter(it) },
+            onOpen = { showJump = false; onSelect(it, Anchor()) },
+            onDismiss = { showJump = false },
+        )
         BoxWithConstraints(Modifier.fillMaxSize().imePadding()) {
-            val compact = maxHeight < 380.dp
-            val showHeader = maxHeight >= 190.dp
+            val compact = maxHeight < 430.dp
+            val showHeader = maxHeight >= 260.dp
+            val showFilters = maxHeight >= 205.dp && !showBookmarks && book.chapters.isNotEmpty()
             Column(Modifier.fillMaxSize()) {
                 if (showHeader) Row(
                     Modifier.fillMaxWidth().heightIn(min = 55.dp).padding(horizontal = 8.dp),
@@ -155,22 +196,32 @@ internal fun BookDirectory(
                     }) { Icon(Icons.Outlined.Search, "搜索章节", Modifier.size(21.dp)) }
                 }
                 if (!compact) DirectoryIntro(book, Modifier.padding(horizontal = gutter).padding(top = 14.dp, bottom = 16.dp))
-                SearchField(
-                    query, { query = it; showBookmarks = false }, "搜索章节名称",
-                    Modifier.fillMaxWidth().padding(horizontal = gutter).focusRequester(focus),
-                )
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = gutter).selectableGroup(),
+                    Modifier.fillMaxWidth().padding(horizontal = gutter),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    SearchField(
+                        query, { query = it; showBookmarks = false; located = null }, "搜索章节名称",
+                        Modifier.weight(1f).focusRequester(focus),
+                    )
+                    if (book.chapters.isNotEmpty()) TextButton(onClick = { clearFocus(); showJump = true }) {
+                        Text("跳章", maxLines = 1)
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = gutter),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    DirectoryTab("目录", !showBookmarks) { showBookmarks = false; clearFocus() }
-                    Spacer(Modifier.width(18.dp))
-                    DirectoryTab("书签", showBookmarks) { showBookmarks = true; clearFocus() }
+                    Row(Modifier.selectableGroup()) {
+                        DirectoryTab("目录", !showBookmarks) { showBookmarks = false; clearFocus() }
+                        DirectoryTab("书签", showBookmarks) { showBookmarks = true; clearFocus() }
+                    }
                     Spacer(Modifier.weight(1f))
                     Row(
-                        Modifier.heightIn(min = 44.dp).clickable(
-                            enabled = currentChapter != null && book.chapters.isNotEmpty(), role = Role.Button,
-                        ) { clearFocus(); query = ""; showBookmarks = false; locate++ }.padding(horizontal = 4.dp),
+                        Modifier.heightIn(min = MinTouchTarget).clickable(enabled = current != null, role = Role.Button) {
+                            current?.let(::locateChapter)
+                        }.padding(horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
@@ -184,22 +235,47 @@ internal fun BookDirectory(
                         )
                     }
                 }
+                if (showFilters) Row(
+                    Modifier.fillMaxWidth().padding(horizontal = gutter).padding(bottom = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ChipRow(
+                        options = DirectoryFilter.entries.filter { it != DirectoryFilter.Later || current != null },
+                        selected = filter,
+                        label = { it.label },
+                        onSelect = { clearFocus(); filter = it; located = null },
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (grouped && directory.volumes.isNotEmpty()) TextButton(onClick = {
+                        clearFocus()
+                        collapsed = if (collapsed.isEmpty()) directory.volumes else emptySet()
+                    }) { Text(if (collapsed.isEmpty()) "全部折叠" else "全部展开") }
+                }
                 val listModifier = Modifier.weight(1f).fillMaxWidth()
                 when {
                     showBookmarks -> DirectoryBookmarks(model, file, book, listModifier, PaddingValues(horizontal = gutter), onSelect)
-                    rows.isEmpty() -> DirectoryMessage(
-                        if (book.chapters.isEmpty()) "还没有章节" else "没有找到匹配的章节", listModifier,
-                    )
+                    rows.isEmpty() -> DirectoryMessage(directoryEmptyMessage(book, needle, filter), listModifier)
                     else -> LazyColumn(
                         state = listState, modifier = listModifier, contentPadding = PaddingValues(horizontal = gutter),
                     ) {
-                        items(rows, key = { it.index }) { (index, chapter) ->
-                            DirectoryChapter(
-                                chapter, index, index == currentChapter, book.chapters.size >= 1_000,
-                                enabled = !book.metadataOnly && (allowVolumes || !chapter.volume) &&
-                                    (chapter.cached || chapter.volume ||
-                                        !chapter.locked && !chapter.url.isNullOrBlank() && chapter.sourceOf(book) != null),
-                            ) { onSelect(index, Anchor()) }
+                        items(rows, key = { it }) { index ->
+                            val chapter = book.chapters[index]
+                            val enabled = chapter.canOpenFromDirectory(book, allowVolumes)
+                            val open = { onSelect(index, Anchor()) }
+                            val modifier = if (located == index) Modifier.background(colors.secondaryContainer)
+                                .semantics { stateDescription = "已定位" } else Modifier
+                            if (grouped && index in directory.volumes) {
+                                DirectoryVolume(
+                                    chapter, index, index == current, index in collapsed, modifier,
+                                    onToggle = {
+                                        collapsed = if (index in collapsed) collapsed - index else collapsed + index
+                                    },
+                                    onOpen = if (enabled) open else null,
+                                )
+                            } else {
+                                DirectoryChapter(chapter, index, index == current, book.chapters.size >= 1_000, enabled, modifier, open)
+                            }
                         }
                     }
                 }
@@ -236,7 +312,8 @@ private fun DirectoryIntro(book: Book, modifier: Modifier) {
 private fun DirectoryTab(label: String, selected: Boolean, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Column(
-        Modifier.heightIn(min = 48.dp).selectable(selected, role = Role.Tab, onClick = onClick).padding(top = 12.dp),
+        Modifier.widthIn(min = MinTouchTarget).heightIn(min = 48.dp)
+            .selectable(selected, role = Role.Tab, onClick = onClick).padding(top = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(label, color = if (selected) colors.onSurface else colors.onSurfaceVariant,
@@ -246,19 +323,51 @@ private fun DirectoryTab(label: String, selected: Boolean, onClick: () -> Unit) 
     }
 }
 
+/** 卷标题负责折叠，单独的阅读按钮保留原有卷页入口，防止展开目录时跳走。 */
 @Composable
-private fun DirectoryChapter(chapter: ChapterMeta, index: Int, current: Boolean, wideNumber: Boolean, enabled: Boolean, onClick: () -> Unit) {
+private fun DirectoryVolume(
+    chapter: ChapterMeta, index: Int, current: Boolean, collapsed: Boolean, modifier: Modifier,
+    onToggle: () -> Unit, onOpen: (() -> Unit)?,
+) {
+    val colors = MaterialTheme.colorScheme
+    val tint = if (current) colors.primary else colors.onSurface
+    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.weight(1f).heightIn(min = 54.dp)
+                .semantics { stateDescription = if (collapsed) "已折叠" else "已展开" }
+                .clickable(role = Role.Button, onClickLabel = if (collapsed) "展开分卷" else "折叠分卷", onClick = onToggle),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text((index + 1).toString().padStart(2, '0'), color = colors.onSurfaceVariant, fontSize = 10.sp)
+            Icon(
+                if (collapsed) Icons.Outlined.KeyboardArrowDown else Icons.Outlined.KeyboardArrowUp,
+                if (current) "当前章节" else null, Modifier.size(20.dp), tint = tint,
+            )
+            Text(chapter.catalogLabel, color = tint, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        if (onOpen != null) TextButton(onClick = onOpen) { Text("读卷页", maxLines = 1) }
+    }
+    HorizontalDivider(color = colors.outlineVariant)
+}
+
+@Composable
+private fun DirectoryChapter(
+    chapter: ChapterMeta, index: Int, current: Boolean, wideNumber: Boolean, enabled: Boolean,
+    modifier: Modifier, onClick: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     val marked = chapter.cached && !chapter.volume
     val muted = if (current) colors.primary else colors.onSurfaceVariant
     val title = if (current) colors.primary else if (enabled) colors.onSurface else colors.onSurfaceVariant
     Column {
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 54.dp).selectable(current, enabled = enabled, role = Role.Button, onClick = onClick),
+            modifier.fillMaxWidth().heightIn(min = 54.dp).selectable(current, enabled = enabled, role = Role.Button, onClick = onClick),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text((index + 1).toString().padStart(2, '0'), Modifier.width(if (wideNumber) 36.dp else 22.dp),
+            Text((index + 1).toString().padStart(2, '0'), Modifier.widthIn(min = if (wideNumber) 36.dp else 22.dp),
                 color = muted, fontSize = 10.sp, maxLines = 1)
             Text(chapter.catalogLabel.ifBlank { "第 ${index + 1} 章" }, Modifier.weight(1f), color = title, fontSize = 14.sp,
                 fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -326,6 +435,13 @@ private fun DirectoryBookmarks(
             HorizontalDivider(color = colors.outlineVariant)
         }
     }
+}
+
+private fun directoryEmptyMessage(book: Book, needle: String, filter: DirectoryFilter): String = when {
+    book.chapters.isEmpty() -> "还没有章节"
+    needle.isNotEmpty() -> "没有找到匹配的章节"
+    filter == DirectoryFilter.Cached -> "还没有缓存章节"
+    else -> "当前章节之后没有更多章节"
 }
 
 @Composable

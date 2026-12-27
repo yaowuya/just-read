@@ -49,7 +49,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -74,6 +73,9 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -120,7 +122,7 @@ import kotlinx.coroutines.launch
 /** 远程详情的入口：主结果，加上同名书在其它书源上的搜索命中（换源候选）。 */
 data class RemoteBook(val hit: SearchHit, val candidates: List<SearchHit> = emptyList())
 
-/** 搜书沿用应用外观。草稿仅筛选本地数据，提交后才按选定范围请求书源。 */
+/** 草稿可匹配在架书的书名、作者和备注。提交后才请求所选书源，结果分组和筛选仅在本地生效。 */
 @Composable
 fun SearchScreen(
     model: LibraryViewModel,
@@ -144,7 +146,7 @@ fun SearchScreen(
     val shelf = remember(file.books) { file.books.filter { it.inShelf } }
     val local = remember(shelf, draft, exact, hasRun, targets.isEmpty()) {
         if (draft.isEmpty() || (hasRun && targets.isNotEmpty())) emptyList()
-        else shelf.filter { matchesSearch(it.title, it.author, draft, exact) }
+        else shelf.filter { it.matchesLocalSearch(draft, exact) }
     }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -196,7 +198,8 @@ fun SearchScreen(
                 onSubmit = { submit(query) }, onBack = ::back, onScope = ::openScope, onExact = { exact = it })
             if (hasRun) {
                 key(submitted, selection) {
-                    SearchResults(model, submitted, targets, exact, local, shelf, onDetails, onRemote,
+                    SearchResults(model, submitted, targets, exact, local, shelf,
+                        onDetails = { hideKeyboard(); onDetails(it) }, onRemote = { hideKeyboard(); onRemote(it) },
                         onRetry = { submit(submitted) }, onMore = { submit(submitted, append = true) },
                         onDisableExact = { exact = false }, onScope = ::openScope, onManage = ::manageSources)
                 }
@@ -269,20 +272,26 @@ private fun SearchControls(
             )
             Icon(Icons.Default.KeyboardArrowDown, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
         }
-        Row(
-            Modifier.toggleable(exact, role = Role.Checkbox, onValueChange = onExact)
-                .heightIn(min = MinTouchTarget).padding(horizontal = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Checkbox(exact, onCheckedChange = null)
-            Text("精确搜索", Modifier.padding(start = 2.dp), style = CaptionStyle,
-                color = if (exact) colors.primary else colors.onSurfaceVariant)
-        }
+        SearchToggle("精确搜索", exact, onExact)
     }
     HorizontalDivider(color = colors.outlineVariant)
 }
 
-// 主搜索用输入法提交关键词；范围筛选使用 Done 结束本地编辑，两处共用清除操作。
+@Composable
+private fun SearchToggle(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        Modifier.toggleable(checked, role = Role.Checkbox, onValueChange = onChange)
+            .heightIn(min = MinTouchTarget).padding(horizontal = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(checked, onCheckedChange = null)
+        Text(label, Modifier.padding(start = 2.dp), style = CaptionStyle,
+            color = if (checked) colors.primary else colors.onSurfaceVariant)
+    }
+}
+
+// 只有主输入框可提交关键词。范围和结果筛选都用输入法的“完成”结束本地编辑。
 @Composable
 private fun SearchInput(value: String, hint: String, onChange: (String) -> Unit, modifier: Modifier, onSubmit: (() -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
@@ -312,7 +321,8 @@ private fun SearchInput(value: String, hint: String, onChange: (String) -> Unit,
                     field()
                 }
                 if (value.isNotEmpty()) {
-                    IconAction(R.drawable.ic_design_close, "清空搜索", colors.onSurfaceVariant) { onChange("") }
+                    val clearLabel = if (onSubmit == null) "清空筛选" else "清空搜索"
+                    IconAction(R.drawable.ic_design_close, clearLabel, colors.onSurfaceVariant) { onChange("") }
                 }
             }
         },
@@ -354,8 +364,9 @@ private fun SearchHistory(
             HorizontalDivider(color = colors.outlineVariant)
         }
         item {
-            val help = if (sourceCount == 0) "也可以查找书架与本地书籍。" else "在 $sourceCount 个已启用书源中查找。"
-            EmptyState(R.drawable.ic_design_search, "从一本想读的书开始", "输入书名或作者，点击搜索。\n$help") {
+            val help = if (sourceCount == 0) "输入书名、作者或备注，查找在架书籍。"
+            else "输入时也会匹配书架备注。\n点击搜索会将关键词发送给 $sourceCount 个书源。"
+            EmptyState(R.drawable.ic_design_search, "从一本想读的书开始", help) {
                 if (sourceCount == 0) SecondaryButton("管理书源", onManage)
             }
         }
@@ -388,34 +399,51 @@ private fun SearchResults(
     val hits = if (localOnly) emptyList() else model.hits
     val merged = remember(hits, word, targets) { mergeSearchHits(hits.filter { it.sourceUrl in targets }, word) }
     val results = remember(merged, exact, word) {
-        if (!exact) merged else merged.filter { matchesSearch(it.first().name, it.first().author, word, true) }
+        if (!exact) merged else merged.filter { group -> group.any { matchesSearch(it.name, it.author, word, true) } }
     }
     val saved = remember(shelf) { shelf.filter { it.remote }.associateBy { it.sourceId to it.url } }
+    var bySource by rememberSaveable { mutableStateOf(false) }
+    var filter by rememberSaveable { mutableStateOf("") }
+    var hideSaved by rememberSaveable { mutableStateOf(false) }
+    val groups = remember(results, bySource, filter, hideSaved, saved, exact, word) {
+        searchResultGroups(results, bySource, filter, if (hideSaved) saved.keys else emptySet(), word.takeIf { exact })
+    }
     val colors = MaterialTheme.colorScheme
     val pending = !localOnly && model.searchPending
-    // 同名书在各来源的命中即换源候选，交给详情页。
     val paused = !localOnly && model.searchPaused
     val progress = if (localOnly) null else model.searchProgress
     val total = progress?.total ?: targets.size
     val failures = progress?.failures ?: 0
-    val count = if (localOnly) local.size else results.size
+    val count = if (localOnly) local.size else groups.values.sumOf { it.size }
     val gutter = bodyGutter
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = gutter, end = gutter, bottom = 22.dp)) {
         item {
-            SearchProgressHeader(count, progress?.done ?: 0, total, failures, pending, paused,
+            SearchProgressHeader(count, progress?.done ?: 0, total, failures, pending, paused, bySource && !localOnly,
                 onStop = { model.pauseSearch() }, onContinue = { model.resumeSearch() }, onRetry = onRetry)
         }
-        if (count == 0) item {
+        if (results.isNotEmpty()) item {
+            SearchResultControls(bySource, filter, hideSaved,
+                onGroup = { bySource = it }, onFilter = { filter = it.take(160) }, onHideSaved = { hideSaved = it })
+            if (groups.isEmpty()) {
+                Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("没有符合筛选条件的书", Modifier.weight(1f), color = colors.onSurfaceVariant, style = CaptionStyle)
+                    TextActionButton("清除筛选", { filter = ""; hideSaved = false })
+                }
+            }
+        } else if (count == 0) item {
             SearchEmpty(pending, paused, localOnly, exact, failures > 0 && failures == total, onDisableExact, onScope, onManage)
         }
         localSearchRows(local, onDetails)
-        itemsIndexed(results, key = { _, group -> "live:${group.first().bookUrl}" }) { index, versions ->
-            val primary = versions.first()
-            val inShelf = saved[primary.sourceUrl to primary.bookUrl]
-            SearchResultRow(primary, versions.size, index, inShelf) {
-                // 点搜索结果直接进详情页；同名多源在详情页的换源入口里选择。
-                if (inShelf != null) onDetails(inShelf.id)
-                else onRemote(RemoteBook(primary, versions))
+        for ((source, books) in groups) {
+            if (source != null) item(key = "source:$source") {
+                SearchSourceHeading(books.first().hit.sourceName.ifBlank { source }, books.size)
+            }
+            itemsIndexed(books, key = { _, book -> book.resultKey }) { index, book ->
+                val inShelf = saved[book.hit.shelfKey]
+                val sourceCount = if (source == null) book.candidates.size else 1
+                SearchResultRow(book.hit, sourceCount, index, inShelf) {
+                    if (inShelf != null) onDetails(inShelf.id) else onRemote(book)
+                }
             }
         }
         if (local.isNotEmpty()) item {
@@ -425,9 +453,10 @@ private fun SearchResults(
                 TextActionButton("管理书源", onManage)
             }
         }
-        if (paused && count > 0) item {
+        if (paused && results.isNotEmpty()) item {
             Notice("搜索已停止，已找到的结果会保留。", Modifier.padding(top = 18.dp))
         }
+        // 筛选清空了可见列表时，下一页仍可能有符合条件的书。
         if (results.isNotEmpty() && !pending && !paused) item {
             TextActionButton("加载更多", onMore, Modifier.fillMaxWidth(), enabled = !model.busy)
         }
@@ -435,8 +464,35 @@ private fun SearchResults(
 }
 
 @Composable
+private fun SearchResultControls(
+    bySource: Boolean, filter: String, hideSaved: Boolean,
+    onGroup: (Boolean) -> Unit, onFilter: (String) -> Unit, onHideSaved: (Boolean) -> Unit,
+) {
+    SegmentedChoice(
+        options = listOf(false, true), selected = bySource,
+        label = { if (it) "按书源分组" else "合并结果" }, onSelect = onGroup, modifier = Modifier.fillMaxWidth(),
+    )
+    Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        SearchInput(filter, "筛选书名或作者", onFilter,
+            Modifier.weight(1f).semantics { contentDescription = "在结果中筛选书名或作者" })
+        SearchToggle("隐藏已在架", hideSaved, onHideSaved)
+    }
+}
+
+@Composable
+private fun SearchSourceHeading(name: String, count: Int) {
+    Row(Modifier.fillMaxWidth().padding(top = 18.dp).semantics(mergeDescendants = true) { heading() },
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(name, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        DesignBadge("$count 本")
+    }
+}
+
+@Composable
 private fun SearchProgressHeader(
-    count: Int, done: Int, total: Int, failures: Int, pending: Boolean, paused: Boolean,
+    count: Int, done: Int, total: Int, failures: Int, pending: Boolean, paused: Boolean, bySource: Boolean,
     onStop: () -> Unit, onContinue: () -> Unit, onRetry: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -445,7 +501,7 @@ private fun SearchProgressHeader(
     Row(Modifier.fillMaxWidth().heightIn(min = 54.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(buildAnnotatedString {
             withStyle(SpanStyle(color = colors.onSurface, fontSize = 12.sp, fontWeight = FontWeight.Medium)) { append("$count") }
-            append(" 本书")
+            append(if (bySource) " 个版本" else " 本书")
             append(if (total == 0) " · 书架与本地" else " · 已搜索 $done/$total 个源")
             // 失败数与进度同排，沿用换源进度条的说明文字颜色，不用红色单独强调。
             if (failures > 0) append(" · $failures 个源失败")

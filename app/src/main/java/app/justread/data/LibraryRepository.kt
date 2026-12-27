@@ -119,7 +119,7 @@ class LibraryRepository(
                 error("无法打开本地书库，原有数据已保留。请检查存储空间后重试。")
             }
             val file = saved.copy(welcomeDone = true, settings = saved.settings.clamped(), books = saved.books.map(::upgradeLocalProgress))
-            _state.value = LibrarySnapshot(loaded = true, file = file)
+            _state.value = LibrarySnapshot(loaded = true, file = file.withLegacyActivitySources())
         }
     }
 
@@ -314,7 +314,19 @@ class LibraryRepository(
         file.copy(settings = settings.clamped())
     }
 
+    /** 只记住用户主动打开的媒体的本机进度。 */
+    internal suspend fun saveMediaPosition(key: String, position: Int) = edit { it.withMediaPosition(key, position) }
+
     suspend fun setShelfGrid(grid: Boolean) = edit { it.copy(shelfGrid = grid) }
+
+    /** 0 表示使用原来的自适应列数，设置列数不覆盖网格和列表的偏好。 */
+    suspend fun setShelfColumns(count: Int) = edit { file ->
+        require(count == 0 || count in 2..4) { "书架列数无效。" }
+        file.copy(shelfColumns = count)
+    }
+
+    /** 在最新快照修改备注，避免从详情页的旧书籍对象写回过期进度。 */
+    suspend fun saveBookRemark(id: String, remark: String) = edit { it.withBookRemark(id, remark) }
 
     /** 在跟随系统、白天、夜晚之间切换外观，不改写手选纸色。 */
     suspend fun setAppearance(mode: String) = edit { it.withAppearance(mode) }
@@ -506,23 +518,25 @@ class LibraryRepository(
         file.copy(books = file.books.map { if (it.id == current.id) updated else it })
     }
 
-    suspend fun record(book: Book, chapterIndex: Int, type: String) = edit { file ->
-        val chapter = book.chapters.getOrNull(chapterIndex) ?: return@edit file
-        val now = clock()
-        val recent = file.activities.any {
-            it.bookId == book.id && it.chapterId == chapter.id && it.type == type && now - it.at < 30_000
-        }
-        if (recent) return@edit file
+    /** 记录成功打开的章节，返回前台计时所绑定的足迹 ID。 */
+    suspend fun record(book: Book, chapterIndex: Int, type: String): String? = editValue { file ->
+        val chapter = book.chapters.getOrNull(chapterIndex) ?: return@editValue file to null
+        val current = file.books.firstOrNull { it.id == book.id } ?: return@editValue file to null
+        val live = current.chapters.getOrNull(chapterIndex)
+        if (live?.id != chapter.id || live.sourceOf(current) != chapter.sourceOf(book)) return@editValue file to null
         val entry = ActivityEntry(
-            id = nextId("act"),
-            bookId = book.id,
-            sourceId = book.sourceId,
-            chapterIndex = chapterIndex,
-            chapterId = chapter.id,
-            type = type,
-            at = now,
+            id = nextId("act"), bookId = book.id, sourceId = chapter.sourceOf(book),
+            chapterIndex = chapterIndex, chapterId = chapter.id, type = type, at = clock(), durationMillis = 0,
         )
-        file.copy(activities = (listOf(entry) + file.activities).take(200))
+        val zone = java.time.ZoneId.systemDefault()
+        val recent = file.activities.lastConsecutiveVisit(entry, zone)
+        if (recent != null) return@editValue file to recent.id
+        file.copy(activities = (listOf(entry) + file.activities).take(200)) to entry.id
+    }
+
+    /** 通过原有原子提交通道保存前台时段，不更改阅读锚点。 */
+    suspend fun addReadingTime(visitId: String, endAt: Long, elapsed: Long) = edit { file ->
+        file.withReadingTime(visitId, endAt, elapsed)
     }
 
     fun exportBackup(password: CharArray?): ByteArray =
@@ -568,7 +582,8 @@ class LibraryRepository(
                 if (bodies.any { (chapterId, lines) -> readParagraphs(book.id, chapterId) != lines }) continue
                 val newer = (book.lastOpenedAt ?: 0L) > (prior.lastOpenedAt ?: 0L)
                 val updated = (if (newer) book else prior).copy(inShelf = prior.inShelf || book.inShelf,
-                    groupIds = (prior.groupIds + groupIds).distinct(), chapters = prior.chapters)
+                    groupIds = (prior.groupIds + groupIds).distinct(), chapters = prior.chapters,
+                    remark = prior.remark.ifBlank { book.remark })
                 next = next.copy(books = next.books.map { if (it.id == updated.id) updated else it })
             }
             valid += book.id
@@ -576,14 +591,14 @@ class LibraryRepository(
         val notes = (next.notes + payload.notes.filter { it.bookId in valid }).distinctBy { it.id }.sortedByDescending { it.createdAt }
         val marks = (next.marks + payload.marks.filter { it.bookId in valid }).distinctBy { it.id }
             .groupBy { it.bookId }.values.flatMap { it.take(100) }
-        val activities = (next.activities + payload.activities.filter { it.bookId in valid }).distinctBy { it.id }.sortedByDescending { it.at }.take(200)
+        val activities = mergeActivityTimes(next.activities, payload.activities.filter { it.bookId in valid })
         val drafts = payload.noteDrafts.filterKeys { key ->
             val owner = key.substringAfter('|').substringBefore('|')
             (key.startsWith("new|") && owner in valid) || (key.startsWith("edit|") && notes.any { it.id == owner })
         }
         next = next.copy(notes = notes, marks = marks, activities = activities,
             noteDrafts = (drafts + next.noteDrafts).entries.toList().takeLast(64).associate { it.toPair() })
-        next = next.withRestoredSettings(payload, includeSettings, valid)
+        next = next.withLegacyActivitySources().withRestoredSettings(payload, includeSettings, valid)
         next to added
     }
 
@@ -816,7 +831,7 @@ class LibraryRepository(
             val updated = edition.copy(id = bookId, tocCount = original.tocCount, addedAt = original.addedAt,
                 chapterIndex = index, paragraphIndex = mapped.first, characterOffset = mapped.second,
                 chapterFraction = paragraphFraction(body, mapped.first, mapped.second), lastOpenedAt = original.lastOpenedAt,
-                pinned = original.pinned, groupIds = original.groupIds,
+                pinned = original.pinned, groupIds = original.groupIds, remark = original.remark,
                 finished = original.finished && !hasNewReadableTail(original, edition, index) { !it.volume && !it.locked },
                 inShelf = true,
                 sourceVariables = emptyMap())
@@ -954,9 +969,12 @@ class LibraryRepository(
         })
     }
 
-    suspend fun explore(sourceUrl: String, pageUrl: String): List<SearchHit> {
-        val source = _state.value.file.sources.find { it.url == sourceUrl && it.enabled && it.enabledExplore }
-            ?: error("发现书源未启用。")
+    /** 发现分类的请求地址只能配合打开时的规则使用，不能在书源被改写后复用旧地址。 */
+    suspend fun explore(expected: BookSource, pageUrl: String): List<SearchHit> {
+        val source = _state.value.file.sources.find {
+            it.url == expected.url && it.enabled && it.enabledExplore && it.exploreUrl.isNotBlank() &&
+                it.exploreUrl == expected.exploreUrl && it.rawJson == expected.rawJson
+        } ?: error("发现分类已变更或停用，请重新选择。")
         return queries.explore(source, pageUrl)
     }
 

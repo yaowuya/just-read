@@ -123,6 +123,23 @@ fun ReaderSettingsForm(model: LibraryViewModel) {
         SwitchRow("阅读工具自动收起", settings.autoHideTools, "翻页后自动回到沉浸阅读。") {
             update(settings.copy(autoHideTools = it))
         }
+        SwitchRow("阅读时保持亮屏", settings.keepScreenOn, "仅在前台阅读正文时生效。") {
+            update(settings.copy(keepScreenOn = it))
+        }
+        SwitchRow("音量键翻页", settings.volumePageTurn, "分页阅读时，音量加翻上一页，音量减翻下一页。") {
+            update(settings.copy(volumePageTurn = it))
+        }
+        if (settings.volumePageTurn) {
+            SwitchRow("反转音量键方向", settings.reverseVolume) { update(settings.copy(reverseVolume = it)) }
+        }
+        SwitchRow("手柄上下键翻页", settings.verticalPageTurn, "分页阅读时，也可使用键盘上下方向键。") {
+            update(settings.copy(verticalPageTurn = it))
+        }
+        SwitchRow("点按立即翻页", settings.instantPageTurn, "点按或按键翻页时跳过滑动动画。") {
+            update(settings.copy(instantPageTurn = it))
+        }
+        TapZoneSettings(settings.tapZones) { update(settings.copy(tapZones = it)) }
+        QuickToolSettings(settings.quickTools) { update(settings.copy(quickTools = it)) }
         SwitchRow("显示时去掉空白段", settings.cleanText) { update(settings.copy(cleanText = it)) }
         SwitchRow("预读只用 Wi-Fi", settings.wifiOnlyDownloads) { update(settings.copy(wifiOnlyDownloads = it)) }
         TextButton(

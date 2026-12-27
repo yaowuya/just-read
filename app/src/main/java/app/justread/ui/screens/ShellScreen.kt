@@ -145,6 +145,7 @@ fun ShellScreen(
     onAbout: () -> Unit,
     onBackup: () -> Unit,
     onRss: () -> Unit,
+    onMedia: () -> Unit,
     onSettings: () -> Unit,
     onSearch: () -> Unit,
     onDetails: (String) -> Unit,
@@ -187,6 +188,7 @@ fun ShellScreen(
                         1 -> DiscoverTab(
                             file, model, navHeight, onSearch = onSearch, onDetails = onDetails, onRemote = onRemote,
                             onSources = onSources, onImportSources = onImportSources, onImport = onImport, onRss = onRss,
+                            onMedia = onMedia,
                         )
                         else -> ProfileTab(
                             file, navHeight, model::setProfileName, onSources, onNotes, onHistory,
@@ -313,6 +315,7 @@ private fun DiscoverTab(
     onImportSources: () -> Unit,
     onImport: () -> Unit,
     onRss: () -> Unit,
+    onMedia: () -> Unit,
 ) {
     val enabledSources = remember(file.sources) { file.sources.filter { it.enabled } }
     val explore = remember(enabledSources) { enabledSources.filter { it.enabledExplore && it.exploreUrl.isNotBlank() } }
@@ -326,8 +329,8 @@ private fun DiscoverTab(
     val group = categoryGroup.takeIf { it in groups } ?: "all"
     val gutter = pageGutter
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
-    BackHandler(showCategories || model.exploreHits.isNotEmpty()) {
-        if (model.exploreHits.isNotEmpty()) model.closeExplore() else showCategories = false
+    BackHandler(showCategories || model.hasExploreSession) {
+        if (model.hasExploreSession) model.closeExplore() else showCategories = false
     }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = gutter, top = 8.dp, end = gutter, bottom = bottom)) {
         item {
@@ -370,6 +373,7 @@ private fun DiscoverTab(
         }
         item {
             GroupCard(Modifier.padding(top = 18.dp, bottom = 12.dp)) {
+                GroupRow(R.drawable.ic_design_grid, "漫画与有声书", "本地文件", showDivider = true, onClick = onMedia)
                 GroupRow(R.drawable.ic_design_compass, "订阅", "RSS / Atom", onClick = onRss)
             }
         }
@@ -543,14 +547,12 @@ private fun DiscoverLocalImport(modifier: Modifier, onImport: () -> Unit) {
 
 private fun LazyListScope.exploreResults(model: LibraryViewModel, onRemote: (SearchHit) -> Unit) {
     val hits = model.exploreHits
-    if (hits.isEmpty()) return
+    if (!model.hasExploreSession) return
     item {
         Column(Modifier.padding(top = 20.dp)) {
             SectionTitle("发现结果", Modifier.semantics { heading() })
-            Row {
-                TextActionButton("收起结果", model::closeExplore)
-                if (model.exploreHasNext) TextActionButton("下一页", model::nextExplore, enabled = !model.busy)
-            }
+            ExplorePageControls(model)
+            if (hits.isEmpty() && !model.busy) Text("暂无书目，可刷新或切换分类。", style = CaptionStyle)
         }
     }
     items(hits.distinctBy { it.sourceUrl to it.bookUrl }) { hit ->
@@ -605,7 +607,7 @@ private fun ExploreSource(source: BookSource, model: LibraryViewModel) {
                         val filled = values.entries.fold(kind.url) { url, (key, value) ->
                             url.replace("{{$key}}", URLEncoder.encode(value, Charsets.UTF_8.name()))
                         }
-                        model.openExplore(source.url, filled)
+                        model.openExplore(source, filled)
                     })
                     else -> Text(kind.title, style = CaptionStyle)
                 }

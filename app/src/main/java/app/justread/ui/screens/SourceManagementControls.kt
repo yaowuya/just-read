@@ -28,6 +28,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import app.justread.R
 import app.justread.data.SourceListChange
 import app.justread.data.SourceMove
+import app.justread.data.hasInvalidMarks
 import app.justread.data.sourceTags
 import app.justread.data.validSourceGroup
 import app.justread.domain.BookSource
@@ -65,15 +67,30 @@ internal fun SourceCheckBar(progress: LibraryViewModel.CheckProgress, onCancel: 
     }
 }
 
-/** 展示常用批量操作；[compact] 时一并收进菜单，删除与停用仍走页面确认。 */
+/** 先按可见范围生成操作对象，再同步去掉已隐藏的勾选，避免清空筛选时重新选中。 */
+@Composable
+internal fun <T, K> rememberVisibleSelection(
+    rows: List<T>,
+    keyOf: (T) -> K,
+    selected: Set<K>,
+    onPrune: (Set<K>) -> Unit,
+): VisibleSelection<K> {
+    val keys = remember(rows, keyOf) { rows.mapTo(linkedSetOf(), keyOf) }
+    val selection = remember(keys, selected) { VisibleSelection(keys, selected) }
+    if (selected.size != selection.checked.size) SideEffect { onPrune(selection.checked) }
+    return selection
+}
+
+/** 展示批量管理操作。书源启停和发现开关独立确认，紧凑模式将主操作也收进菜单。 */
 @Composable
 internal fun SourceBatchMenu(
     compact: Boolean,
     enabled: Boolean,
     canExport: Boolean,
     checkCount: Int,
-    canClear: Boolean,
+    selection: List<BookSource>,
     onCheck: () -> Unit,
+    onExplore: (Boolean) -> Unit,
     onGroup: (Boolean) -> Unit,
     onClear: () -> Unit,
     onEnable: () -> Unit,
@@ -124,10 +141,13 @@ internal fun SourceBatchMenu(
                     action("删除", apply = onDelete)
                     HorizontalDivider()
                 }
+                action("启用发现", selection.any { !it.enabledExplore }) { onExplore(true) }
+                action("停用发现", selection.any { it.enabledExplore }) { onExplore(false) }
+                HorizontalDivider()
                 action("检测所选已启用书源 ($checkCount)", checkCount > 0, onCheck)
                 action("添加分组") { onGroup(true) }
                 action("移除分组") { onGroup(false) }
-                action("清除失效标记", canClear, onClear)
+                action("清除失效标记", selection.any { it.hasInvalidMarks() }, onClear)
                 HorizontalDivider()
                 action("导出", canExport, onExport)
             }
