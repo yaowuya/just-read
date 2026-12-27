@@ -2,7 +2,6 @@ package app.justread.ui
 
 import android.app.Application
 import android.net.Uri
-import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -13,12 +12,14 @@ import app.justread.data.BackupCodec
 import app.justread.data.BackupPayload
 import app.justread.data.SearchPage
 import app.justread.data.SearchProgress
+import app.justread.data.SourceCandidateCache
+import app.justread.data.pendingShelfCoverUrl
 import app.justread.domain.Book
 import app.justread.domain.BookSource
 import app.justread.domain.ReaderSettings
-import app.justread.importing.EpubImporter
-import app.justread.importing.ImportedBook
-import app.justread.importing.TxtImporter
+import app.justread.importing.BookImportBatch
+import app.justread.importing.documentInfo
+import app.justread.importing.stageBookImport
 import app.justread.reader.ChapterCache
 import app.justread.reader.PrefetchFailures
 import app.justread.reader.sameChapter
@@ -31,11 +32,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStream
-import java.util.UUID
+
+/** 预览与成功回执由同一个状态持有，确认过程中重建页面也不会丢失结果。 */
+internal sealed interface BookImportState {
+    data object Idle : BookImportState
+    data class Preview(val batch: BookImportBatch, val saving: Boolean = false) : BookImportState
+    data class Done(val added: Int) : BookImportState
+}
 
 sealed interface BackupState {
     data object Idle : BackupState
@@ -52,7 +63,8 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
 
     var message by mutableStateOf<String?>(null)
     var busy by mutableStateOf(false)
-    var stagedBooks by mutableStateOf<List<ImportedBook>?>(null)
+    internal var bookImport by mutableStateOf<BookImportState>(BookImportState.Idle)
+        private set
     var stagedSources by mutableStateOf<List<BookSource>?>(null)
     var sourceInputError by mutableStateOf<String?>(null)
         private set
@@ -71,6 +83,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     private val prefetchJobs = mutableMapOf<String, Job>()
     private val prefetchLoads = mutableMapOf<String, Deferred<Boolean>>()
     private val prefetchFailures = PrefetchFailures()
+    private val shelfCoverRequests = Semaphore(3)
     private val positions = Channel<PositionUpdate>(Channel.UNLIMITED)
     var searchPending by mutableStateOf(false)
         private set
@@ -331,7 +344,9 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    internal val sourceChanges = SourceChangeSession(repository, viewModelScope)
+    internal val sourceChanges = SourceChangeSession(repository, viewModelScope, SourceCandidateCache {
+        File(checkNotNull(app.cacheDir), "source-candidates-v1")
+    })
     internal fun saveChangeSettings(value: app.justread.domain.ChangeSourceSettings) = work { repository.setChangeSettings(value) }
 
     /** 停止旧版预取，再按调用方选择的确认方式交由仓库换源。 */
@@ -339,16 +354,22 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         plan: app.justread.data.SourceChange, picked: app.justread.data.Candidate, mode: String,
         options: app.justread.domain.ChangeSourceSettings, confirm: app.justread.data.ConfirmChapter,
         compare: app.justread.data.ConfirmChapterComparison? = null,
+        refreshCatalog: Boolean = false,
     ): app.justread.data.ChangeResult? {
         prefetchJobs.remove(plan.book.id)?.cancel()
         prefetchFailures.reset(plan.book.id)
-        return repository.applyChange(plan.book, picked, mode, options, confirm, compare)
+        val target = if (refreshCatalog) repository.reloadSourceCandidate(plan.book, picked, options.checkAuthor) else picked
+        return repository.applyChange(plan.book, target, mode, options, confirm, compare).also { changed ->
+            // 已有有效本地封面时 pendingShelfCoverUrl 为 null，fetchShelfCover 会直接返回。
+            if (mode == "book" || mode == "copy") changed?.book?.let(::fetchShelfCover)
+        }
     }
 
     fun switchSource(bookId: String, hit: SearchHit, mode: String, confirm: app.justread.data.ConfirmChapter, onDone: (Book) -> Unit) = work {
         prefetchJobs.remove(bookId)?.cancel()
         prefetchFailures.reset(bookId)
         val book = repository.switchSource(bookId, hit, mode, confirm) ?: return@work
+        if (mode == "book" || mode == "copy") fetchShelfCover(book)
         onDone(book)
         message = when (mode) {
             "chapter" -> "已更新本章正文。"
@@ -415,60 +436,60 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     /** 昵称仅保存到当前书库，不连接账号服务。 */
     fun setProfileName(name: String) = work { repository.setProfileName(name) }
 
+    /** 新选择覆盖旧预览。元数据查询、正文解析和字数统计都在后台完成。 */
     fun stageImport(uris: List<Uri>) {
         if (uris.isEmpty()) return
-        importStage?.cancel()
-        stagedBooks = null
+        cancelImport()
         importStage = launchWork {
-            if (uris.size > 5) error("一次最多导入 5 个文件。")
             val batch = withContext(Dispatchers.IO) {
-                val parsed = mutableListOf<ImportedBook>()
-                val problems = mutableListOf<String>()
-                var total = 0L
-                for (uri in uris) {
-                    val name = displayName(uri)
-                    try {
-                        val epub = name.endsWith(".epub", true)
-                        if (!epub && !name.endsWith(".txt", true)) error("只支持 TXT 或 EPUB 本地书籍。")
-                        val bytes = readUri(uri, if (epub) EpubImporter.MAX_BYTES else TxtImporter.MAX_BYTES)
-                        total += bytes.size
-                        if (total > 32 * 1024 * 1024) error("这一批文件合计不能超过 32 MiB。")
-                        val id = "local-${UUID.randomUUID()}"
-                        val now = System.currentTimeMillis()
-                        parsed += if (epub) EpubImporter.parse(bytes, name, id, now) else TxtImporter.parse(bytes, name, id, now)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Exception) {
-                        problems += "$name：${error.message ?: "无法读取"}"
-                    }
+                stageBookImport(uris, info = { uri ->
+                    ensureActive()
+                    documentInfo(getApplication(), uri)
+                }) { uri, limit ->
+                    ensureActive()
+                    readUri(uri, limit)
                 }
-                parsed to problems
             }
-            if (batch.first.isEmpty()) error(batch.second.firstOrNull() ?: "没有可导入的书籍。")
-            stagedBooks = batch.first
-            if (batch.second.isNotEmpty()) message = "已跳过 ${batch.second.size} 个文件。${batch.second.first()}"
+            bookImport = BookImportState.Preview(batch)
         }
     }
 
-    fun confirmImport() = work {
-        val pending = stagedBooks ?: return@work
-        val added = repository.addImported(pending)
-        stagedBooks = null
-        message = when {
-            added == 0 -> "所选书籍已在书架中。"
-            pending.size == 1 -> "已放入《${pending.first().book.title}》。"
-            else -> "已导入 $added 本书。"
+    /** 只提交已预览的成功项；写入失败保留这一批，成功后通知页面实际新增数量。 */
+    fun confirmImport() {
+        val pending = bookImport as? BookImportState.Preview ?: return
+        if (busy || pending.saving || pending.batch.previews.isEmpty()) return
+        val saving = pending.copy(saving = true)
+        bookImport = saving
+        work {
+            try {
+                val added = repository.addImported(pending.batch.previews.map { it.imported })
+                if (bookImport === saving) bookImport = BookImportState.Done(added)
+            } finally {
+                if (bookImport === saving) bookImport = pending
+            }
         }
     }
 
+    /** 真正返回时取消仍在解析的批次。已确认的写入继续完成，但不向下次打开的页面回填回执。 */
+    internal fun leaveImport() {
+        val preview = bookImport as? BookImportState.Preview
+        if (preview == null || preview.saving || preview.batch.previews.isEmpty()) cancelImport()
+    }
+
+    /** 清除本次预览或回执，不改变已保存的书籍。 */
     fun cancelImport() {
         importStage?.cancel()
-        stagedBooks = null
+        bookImport = BookImportState.Idle
     }
 
     fun removeBook(id: String) = work { repository.removeBook(id) }
     fun removeBooks(ids: List<String>) = work { repository.removeBooks(ids) }
-    fun restoreShelf(ids: List<String>) = work { repository.restoreShelf(ids) }
+    /** 恢复在架状态后才补取封面，不把封面网络错误当成恢复失败。 */
+    fun restoreShelf(ids: List<String>) = work {
+        val offShelf = library.value.file.books.filter { it.id in ids && !it.inShelf }.mapTo(hashSetOf()) { it.id }
+        repository.restoreShelf(ids)
+        library.value.file.books.filter { it.id in offShelf }.forEach(::fetchShelfCover)
+    }
     fun setPinned(ids: List<String>, pinned: Boolean) = work { repository.setPinned(ids, pinned) }
 
     fun setFinished(id: String, finished: Boolean) = work { repository.setFinished(id, finished) }
@@ -592,7 +613,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     fun updateSettings(settings: ReaderSettings) = work { repository.updateSettings(settings) }
 
     fun setGrid(grid: Boolean) = work { repository.setShelfGrid(grid) }
-    /** 在跟随系统、白天、夜晚之间切换外观；阅读纸色单独保存，不随外观改变。 */
+    /** 在跟随系统、白天、夜晚之间切换外观，不改写手选纸色。 */
     fun setAppearance(mode: String) = work { repository.setAppearance(mode) }
     fun setShelfFilter(filter: String) = work { repository.setShelfFilter(filter) }
     fun setShelfSort(sort: String) = work { repository.setShelfSort(sort) }
@@ -777,7 +798,27 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     fun removeSearchHistory(keyword: String) = work { repository.removeSearchHistory(keyword) }
 
     internal suspend fun previewRemote(hit: SearchHit): Book = repository.preview(hit)
-    internal suspend fun addRemote(book: Book): Book = repository.addPreview(book)
+    /** 先完成入架，详情页或阅读器不等待封面下载。 */
+    internal suspend fun addRemote(book: Book): Book {
+        val (saved, added) = repository.addPreview(book)
+        if (added) fetchShelfCover(saved)
+        return saved
+    }
+
+    private fun fetchShelfCover(book: Book) {
+        if (book.pendingShelfCoverUrl() == null) return
+        viewModelScope.launch {
+            shelfCoverRequests.withPermit {
+                try {
+                    repository.fetchShelfCover(book)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // 封面是可选内容，失败时继续使用现有的排版封面，不打断阅读。
+                }
+            }
+        }
+    }
     internal fun refreshCover(book: Book) = work {
         repository.refreshCover(book)
         message = "封面已刷新。"
@@ -866,17 +907,6 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
             result.write(buffer, 0, count)
         }
         return result.toByteArray()
-    }
-
-    private fun displayName(uri: Uri): String {
-        val resolver = getApplication<Application>().contentResolver
-        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (index >= 0) return cursor.getString(index) ?: "未命名.txt"
-            }
-        }
-        return uri.lastPathSegment ?: "未命名.txt"
     }
 
     private fun work(block: suspend () -> Unit): Job = launchWork(block)

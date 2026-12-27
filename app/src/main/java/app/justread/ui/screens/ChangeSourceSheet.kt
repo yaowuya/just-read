@@ -3,6 +3,10 @@ package app.justread.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -34,8 +38,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
@@ -67,6 +74,7 @@ import app.justread.ui.theme.bodyGutter
 import app.justread.ui.theme.designColors
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.abs
 
 private val SourceBookTitleText = TextStyle(fontSize = 18.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
 private val SourceMetaText = TextStyle(fontSize = 13.sp, lineHeight = 18.sp)
@@ -191,7 +199,8 @@ private fun MigrationFields(settings: ChangeSourceSettings, change: (ChangeSourc
 /**
  * 展示换源选项、查找进度和候选。选定候选后由 ViewModel 校验正文并应用结果。
  * 单书按 v1.5 排布书籍、搜索筛选、进度和候选。标题随列表上滑，关闭入口和页脚固定。
- * [autoStart] 为真时打开即恢复上次结果，或在没有缓存时查找全部可搜索来源；
+ * 单书允许横滑或系统返回关闭，纵向拖动只用于滚动；应用换源结果时不能关闭。
+ * 单书打开即恢复上次结果，或在没有缓存时查找全部可搜索来源；
  * 用户可在来源选择器缩小范围，缩小后在筛选面板仍可用“查找全部”恢复全量；
  * [chapterTitle] 是阅读器当前章节标题；[topContent] 显示在候选之后；
  * [onManageSources] 由宿主提供，为空时筛选区和空态退回“重新选择来源”，避免死入口。
@@ -201,7 +210,6 @@ private fun MigrationFields(settings: ChangeSourceSettings, change: (ChangeSourc
 internal fun ChangeSourceSheet(
     model: LibraryViewModel, ids: List<String>, onClose: () -> Unit,
     singleMode: String? = null, onSwitched: (Book, String) -> Unit = { _, _ -> },
-    autoStart: Boolean = false,
     chapterTitle: String? = null,
     topContent: (@Composable () -> Unit)? = null,
     onManageSources: (() -> Unit)? = null,
@@ -220,13 +228,14 @@ internal fun ChangeSourceSheet(
     }
     val task = model.sourceChanges
     val input = task.request?.takeIf { it.ids == ids && it.single == single }
+    val blockedByBackground = task.backgroundBlocks(ids, single)
     val preview = if (input == null) null else task.preview
     val pending = task.searching && input != null
     val scope = rememberCoroutineScope()
     val confirm = rememberChapterConfirmation()
     val compare = if (single) rememberChapterComparison() else null
     var applying by remember { mutableStateOf(false) }
-    var background by remember { mutableStateOf(false) }
+    var transferred by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(input?.options ?: file.changeSource) }
     var expanded by remember { mutableStateOf(false) }
     var filter by remember { mutableStateOf("") }
@@ -246,7 +255,7 @@ internal fun ChangeSourceSheet(
     var result by remember { mutableStateOf<ChangeSummary?>(null) }
     var mode by remember { mutableStateOf(singleMode ?: "book") }
     var scopeMode by remember { mutableStateOf("all") }
-    var picking by remember { mutableStateOf(single && !autoStart && input == null && allSourceUrls.isNotEmpty()) }
+    var picking by remember { mutableStateOf(false) }
     var manualReload by remember { mutableStateOf(false) }
     var readableOnly by remember { mutableStateOf(false) }
     var confidentOnly by remember { mutableStateOf(false) }
@@ -271,51 +280,55 @@ internal fun ChangeSourceSheet(
     }
     val resetPosition = resetsReadingProgress(mode, settings)
     fun requestFor(range: Set<String>, options: ChangeSourceSettings): ChangeRequest {
-        val fromStart = resetsReadingProgress(mode, options)
-        val originChapter = current?.let { it.chapters.getOrNull(it.chapterIndex)?.id }
         return ChangeRequest(ids, range, options, single, keyword.takeIf { single },
-            resetPosition = fromStart, originChapterId = originChapter.takeIf { single && !fromStart })
+            resetPosition = resetsReadingProgress(mode, options),
+            allSources = single && range == allSourceUrls)
     }
-    // 阅读页换源打开即恢复同一目标章节的上次结果，或对全部可搜索来源发起查找。
-    var autoStarted by remember { mutableStateOf(false) }
-    LaunchedEffect(autoStart, input, defaultScope) {
-        if (!autoStart || autoStarted || input != null || defaultScope.isEmpty()) return@LaunchedEffect
-        autoStarted = true
+    // 重新打开优先接回正在运行的任务，或复用已完成候选；换章和切换应用模式不触网。
+    var didOpen by remember { mutableStateOf(input != null) }
+    LaunchedEffect(single, input, sources, blockedByBackground) {
+        if (!single || didOpen || blockedByBackground || current == null) return@LaunchedEffect
         val range = defaultScope
         selected = range
         status = ""
         omitted = emptySet()
         manualReload = false
         val request = requestFor(range, settings)
-        if (!task.restore(request)) task.start(request)
+        task.open(request, current, sources)
+        didOpen = true
     }
     LaunchedEffect(groupUrls) {
         if (groupUrls.isEmpty() && scopeMode == "group") scopeMode = "all"
     }
     fun close() {
         if (applying) return
-        if (!background && input != null && task.request === input) task.clear()
+        task.close(input)
+        onClose()
+    }
+    fun continueInBackground() {
+        if (applying || !task.continueInBackground(input)) return
+        transferred = true
         onClose()
     }
     val ownedRequest by rememberUpdatedState(input)
     DisposableEffect(task, ids, single) {
         onDispose {
-            if (!background && ownedRequest != null && task.request === ownedRequest) task.clear()
+            if (!transferred) task.close(ownedRequest)
         }
     }
     fun startSearch(range: Set<String>, manual: Boolean, options: ChangeSourceSettings) {
         val available = range.intersect(allSourceUrls)
-        if (available.isEmpty() || applying) return
+        if (available.isEmpty() || applying || !task.start(requestFor(available, options), current)) return
         selected = available
         status = ""
         omitted = emptySet()
         manualReload = manual
         picking = false
-        task.start(requestFor(available, options))
     }
     fun showSourcePicker() {
+        if (blockedByBackground) return
         val previous = input?.sources.orEmpty().intersect(allSourceUrls)
-        task.clear()
+        if (input != null && task.request === input) task.clear()
         status = ""
         filter = ""
         picking = true
@@ -326,16 +339,14 @@ internal fun ChangeSourceSheet(
         selected = previous.ifEmpty { defaultScope }
     }
     fun refresh(manual: Boolean, options: ChangeSourceSettings) {
-        val range = (input?.sources ?: defaultScope).intersect(allSourceUrls)
+        val range = if (input == null || input.allSources) defaultScope else input.sources.intersect(allSourceUrls)
         // 旧范围已停用时让用户重新选源，避免重试无反馈或擅自扩大范围。
         if (range.isEmpty() && allSourceUrls.isNotEmpty()) showSourcePicker()
         else startSearch(range, manual, options)
     }
-    LaunchedEffect(resetPosition, input?.resetPosition) {
-        if (single && !picking && input != null && input.resetPosition != resetPosition) refresh(true, settings)
-    }
     fun apply(rows: List<SourceChange>, targetMode: String) {
         if (applying || input == null) return
+        val refreshCatalog = task.fromCache
         mode = targetMode
         applying = true
         status = ""
@@ -344,7 +355,7 @@ internal fun ChangeSourceSheet(
                 var completed: Book? = null
                 val summary = applySourceChangesReporting(rows) { item, picked ->
                     status = "正在验证《${item.book.title}》的目标正文…"
-                    model.applyChange(item, picked, targetMode, settings, confirm, compare = compare)
+                    model.applyChange(item, picked, targetMode, settings, confirm, compare = compare, refreshCatalog = refreshCatalog)
                         ?.also { completed = it.book }
                 }
                 if (single && completed != null) {
@@ -356,7 +367,7 @@ internal fun ChangeSourceSheet(
                         else -> "已更换书源"
                     }
                     model.message = done + notes + marks
-                    task.clear()
+                    if (task.request === input) task.clear()
                     onSwitched(checkNotNull(completed), targetMode)
                 } else if (single) status = summary.reasons.firstOrNull() ?: "已保留原版。"
                 else result = summary
@@ -366,14 +377,13 @@ internal fun ChangeSourceSheet(
     val state = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
     val corner = if (single) 28.dp else SheetRadius
     ModalBottomSheet(
-        // 单书面板的下滑和遮罩关闭都关掉：列表向下滚动时极易误关，只保留右上角 ×；
-        // 批量面板保留默认的下滑、遮罩和返回关闭。
-        onDismissRequest = { if (!single) close() },
+        // 单书纵向拖动留给列表，返回手势沿用系统派发；批量面板保留默认交互。
+        onDismissRequest = ::close,
         sheetState = state,
         sheetGesturesEnabled = !single,
         properties = if (single) {
             ModalBottomSheetProperties(
-                shouldDismissOnBackPress = false,
+                shouldDismissOnBackPress = !applying,
                 shouldDismissOnClickOutside = false,
             )
         } else {
@@ -411,7 +421,8 @@ internal fun ChangeSourceSheet(
                 mode = mode,
                 task = task,
                 onClose = ::close,
-                onBackground = { background = true },
+                onBackground = ::continueInBackground,
+                blockedByBackground = blockedByBackground,
                 onApply = ::apply,
                 onStart = { range ->
                     status = ""
@@ -423,7 +434,7 @@ internal fun ChangeSourceSheet(
         }
         val colors = MaterialTheme.colorScheme
         val activeChange = if (input == null) null else (preview ?: task.partial).firstOrNull { it.book.id == current?.id }
-        val candidates = activeChange?.candidates.orEmpty()
+        val candidates = remember(activeChange, sources) { currentSourceCandidates(activeChange?.candidates.orEmpty(), sources) }
         val matchStart = remember(current, resetPosition) { current?.let { sourceChangeStart(it, mode, settings) } }
         val allViews = remember(matchStart, candidates) { candidateViews(matchStart, candidates) }
         val sourceOrder = remember(sources) { sources.withIndex().associate { it.value.url to it.index } }
@@ -443,6 +454,8 @@ internal fun ChangeSourceSheet(
         val sourceLabel = currentSource?.name ?: current?.sourceLabel.orEmpty()
         val progressLabel = when {
             applying -> status.ifBlank { "正在切换书源" }
+            blockedByBackground -> "已有后台查找任务"
+            pending && task.inBackground -> "后台查找中"
             pending -> if (manualReload) "正在重新查找" else "正在查找"
             stopped -> "已暂停"
             searchError != null -> "查找失败"
@@ -452,6 +465,7 @@ internal fun ChangeSourceSheet(
         }
         val progressFraction = when {
             applying -> null
+            blockedByBackground -> null
             (pending || stopped) && task.progressTotal > 0 ->
                 (task.progressDone.toFloat() / task.progressTotal).coerceIn(0f, 1f)
             pending -> null
@@ -508,6 +522,11 @@ internal fun ChangeSourceSheet(
                                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
                             )
                         }
+                        if (pending && !task.inBackground && !applying) {
+                            Box(Modifier.fillMaxWidth().padding(horizontal = 20.dp), contentAlignment = Alignment.CenterEnd) {
+                                TextActionButton("后台继续查找", ::continueInBackground)
+                            }
+                        }
                         SourceSwitchNote()
                     }
                 },
@@ -525,6 +544,10 @@ internal fun ChangeSourceSheet(
                         onClear = { selected = emptySet() },
                         onSelected = { url, checked -> selected = if (checked) selected + url else selected - url },
                     )
+                } else if (blockedByBackground) {
+                    item("source-background-busy") {
+                        Notice("另一个换源任务正在后台运行，可回书架查看进度。", Modifier.padding(horizontal = 20.dp, vertical = 10.dp))
+                    }
                 } else {
                     item("source-main-filters") {
                         SourcePrimaryFilters(
@@ -612,6 +635,16 @@ internal fun ChangeSourceSheet(
     }
 }
 
+/** 只复用仍启用、规则未改且不是现用来源的候选；名称和排序等展示信息取当前来源。 */
+internal fun currentSourceCandidates(rows: List<Candidate>, eligible: List<BookSource>): List<Candidate> {
+    val sources = eligible.associateBy { it.url }
+    return rows.mapNotNull { row ->
+        val source = sources[row.source.url] ?: return@mapNotNull null
+        if (source.rawJson != row.source.rawJson || source.searchUrl != row.source.searchUrl) return@mapNotNull null
+        row.copy(source = source)
+    }
+}
+
 /** 可切换性按实际准备切换的章节判断，另有章节可读也不能代替当前目标章。 */
 internal fun candidateViews(current: Book?, rows: List<Candidate>): List<CandidateView> = rows.map { row ->
     val chapters = row.book.chapters
@@ -662,7 +695,9 @@ private fun SourceSheetLayout(
     val colors = MaterialTheme.colorScheme
     val listState = rememberLazyListState()
     val showTitle by remember { derivedStateOf { listState.firstVisibleItemIndex == 0 } }
-    Column(Modifier.fillMaxWidth().fillMaxHeight(0.94f)) {
+    val dismiss by rememberUpdatedState(onClose)
+    val swipe = if (closeEnabled) Modifier.dismissOnSourceSwipe { dismiss() } else Modifier
+    Column(Modifier.fillMaxWidth().fillMaxHeight(0.94f).then(swipe)) {
         Box(Modifier.fillMaxWidth().heightIn(min = 64.dp).clipToBounds()) {
             if (showTitle) {
                 Text(
@@ -689,6 +724,30 @@ private fun SourceSheetLayout(
             content = content,
         )
         footer()
+    }
+}
+
+private fun Modifier.dismissOnSourceSwipe(onDismiss: () -> Unit): Modifier = pointerInput(Unit) {
+    val dismissDistance = 72.dp.toPx()
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false)
+        var displacement = Offset.Zero
+        var vertical = false
+        // Let nested controls handle their own drags first, and never steal a drag that started vertically.
+        val start = awaitTouchSlopOrCancellation(down.id) { change, overSlop ->
+            if (abs(overSlop.y) >= abs(overSlop.x)) vertical = true
+            if (!vertical) {
+                displacement = overSlop
+                change.consume()
+            }
+        } ?: return@awaitEachGesture
+        val completed = drag(start.id) { change ->
+            displacement += change.positionChange()
+            change.consume()
+        }
+        // Use net travel on release so a short drag or a swipe that reverses is not a dismissal.
+        val horizontal = abs(displacement.x)
+        if (completed && horizontal >= dismissDistance && horizontal > abs(displacement.y)) onDismiss()
     }
 }
 
@@ -1359,6 +1418,7 @@ private fun BatchSourceSheet(
     task: SourceChangeSession,
     onClose: () -> Unit,
     onBackground: () -> Unit,
+    blockedByBackground: Boolean,
     onApply: (List<SourceChange>, String) -> Unit,
     onStart: (Set<String>) -> Unit,
 ) {
@@ -1378,7 +1438,8 @@ private fun BatchSourceSheet(
                 )
             }
             result != null -> StickyActions("完成", onClose)
-            pending -> StickyActions("取消查找", { task.clear() }, secondaryLabel = "后台继续", onSecondary = { onBackground(); onClose() })
+            blockedByBackground -> StickyActions("关闭", onClose)
+            pending -> StickyActions("取消查找", { task.clear() }, secondaryLabel = "后台继续", onSecondary = onBackground)
             preview == null -> StickyActions("查找 · ${targets.size} 个源", { onStart(targets) }, targets.isNotEmpty(), "取消", onClose)
             else -> StickyActions("确认换源 · $matches", {
                 onApply(preview.map { if (it.book.id in omitted) it.copy(candidates = emptyList()) else it }, mode)
@@ -1403,6 +1464,7 @@ private fun BatchSourceSheet(
                 BusyBar(true)
                 Notice(task.status)
             }
+            blockedByBackground -> Notice("另一个换源任务正在后台运行，可回书架查看进度。")
             preview == null -> {
                 LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (task.status.isNotBlank()) item { Notice(task.status) }

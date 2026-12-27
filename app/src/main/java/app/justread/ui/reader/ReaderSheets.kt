@@ -104,6 +104,7 @@ import app.justread.ui.BookMatch
 import app.justread.ui.IconAction
 import app.justread.ui.LibraryViewModel
 import app.justread.ui.ReadingAssistant
+import app.justread.ui.screens.AutoNightPaperSwitch
 import app.justread.ui.screens.ReaderSettingsForm
 import app.justread.ui.theme.FieldRadius
 import app.justread.ui.theme.LocalNarrowLayout
@@ -783,6 +784,7 @@ private fun TypographySheet(model: LibraryViewModel, settings: ReaderSettings, t
                 update(settings.copy(paragraphSpacing = it.toFloatOrNull() ?: settings.paragraphSpacing))
             }
             SettingTitle("纸张与光线")
+            AutoNightPaperSwitch(settings.autoNightPaper) { update(settings.copy(autoNightPaper = it)) }
             val swatchShape = RoundedCornerShape(FieldRadius)
             Row(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 listOf("paper" to "暖纸", "white" to "纯白", "light" to "米白", "sage" to "浅绿", "mist" to "晨雾", "dark" to "夜读").forEach { (key, label) ->
@@ -906,12 +908,11 @@ private fun SourceSheet(
             it.id != book.id && it.chapters.isNotEmpty() && titleKey(it.title) == title && titleKey(it.author) == author
         }.distinctBy { it.id }.toList()
     }
-    // 与 read-pilot 一致：打开换源即按全部可用来源查找候选；本机版本收在折叠区里。
+    // 单书面板优先复用候选；本机版本收在折叠区里。
     app.justread.ui.screens.ChangeSourceSheet(
         model, listOf(book.id), onClose = onClose,
         singleMode = "book",
         onSwitched = { updated, mode -> switched(updated, mode) },
-        autoStart = true,
         chapterTitle = chapterTitle,
         onManageSources = { onClose(); onManageSources() },
         topContent = {

@@ -170,31 +170,11 @@ fun notesExportText(notes: List<Note>, books: List<Book>): String {
     }
 }
 
-enum class PickVerdict { Ok, Unsupported, TooLarge }
-
-const val TXT_LIMIT_BYTES = 2L * 1024 * 1024
-const val EPUB_LIMIT_BYTES = 20L * 1024 * 1024
-const val IMPORT_BATCH_LIMIT_BYTES = 32L * 1024 * 1024
-const val IMPORT_BATCH_LIMIT = 5
-
-/** Decides whether a picked document can be staged, using the same limits as the importers. */
-fun classifyPick(name: String, size: Long): PickVerdict {
-    val lower = name.trim().lowercase()
-    return when {
-        lower.endsWith(".epub") -> if (size > EPUB_LIMIT_BYTES) PickVerdict.TooLarge else PickVerdict.Ok
-        lower.endsWith(".txt") -> if (size > TXT_LIMIT_BYTES) PickVerdict.TooLarge else PickVerdict.Ok
-        else -> PickVerdict.Unsupported
-    }
-}
-
 fun formatBytes(size: Long): String = when {
     size < 0L -> "大小未知"
     size >= 1024L * 1024L -> String.format(Locale.CHINA, "%.1f MB", size / 1024.0 / 1024.0)
     else -> "${(size / 1024L).coerceAtLeast(1L)} KB"
 }
-
-fun importedCharCount(paragraphs: Map<String, List<String>>): Int =
-    paragraphs.values.sumOf { list -> list.sumOf { it.length } }
 
 fun importedExcerpt(paragraphs: Map<String, List<String>>): String =
     paragraphs.values.firstOrNull { it.isNotEmpty() }?.firstOrNull()?.trim().orEmpty()

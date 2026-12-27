@@ -29,4 +29,35 @@ class RemotePreviewTest {
         assertEquals(null, coverSampleSize(0, 1000))
         assertEquals(null, coverSampleSize(16000, 16000))
     }
+
+    @Test fun newlyShelvedCoverCanBeFetchedOnlyForTheDeclaredSource() {
+        val address = "${source.url}/cover.jpg"
+        val preview = candidate.copy(coverUrl = address, inShelf = false)
+        val saved = LibraryFile(sources = listOf(source)).bookForAddition(preview.copy(inShelf = true)) { "new" }
+
+        assertEquals(address, saved.pendingShelfCoverUrl())
+        assertNull(preview.pendingShelfCoverUrl())
+        assertNull(saved.copy(coverUrl = "https://other.example/cover.jpg").pendingShelfCoverUrl())
+        assertNull(saved.copy(coverUrl = null).pendingShelfCoverUrl())
+        assertNull(saved.copy(coverRevision = 1L).pendingShelfCoverUrl())
+    }
+
+    @Test fun restoringAnEditionCanUseItsNewlyDiscoveredCoverWithoutResettingProgress() {
+        val prior = candidate.copy(inShelf = false, lastOpenedAt = 123L, paragraphIndex = 2)
+        val file = LibraryFile(books = listOf(prior), sources = listOf(source))
+        val cover = "${source.url}/cover.png"
+
+        assertEquals(prior.copy(inShelf = true, coverUrl = cover), file.bookForAddition(candidate.copy(coverUrl = cover)) { "new" })
+        assertEquals(prior.copy(inShelf = true), file.bookForAddition(candidate.copy(coverUrl = "https://other.example/cover.png")) { "new" })
+    }
+
+    @Test fun lateCoverCannotWriteOverANewerCoverOrDifferentEdition() {
+        val starting = candidate.copy(coverUrl = "${source.url}/cover.jpg")
+
+        assertTrue(starting.copy(paragraphIndex = 2).acceptsShelfCover(starting))
+        assertFalse(starting.copy(inShelf = false).acceptsShelfCover(starting))
+        assertFalse(starting.copy(url = "${source.url}/different").acceptsShelfCover(starting))
+        assertFalse(starting.copy(coverUrl = "${source.url}/different.jpg").acceptsShelfCover(starting))
+        assertFalse(starting.copy(coverRevision = 2L).acceptsShelfCover(starting))
+    }
 }

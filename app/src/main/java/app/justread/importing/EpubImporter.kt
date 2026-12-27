@@ -30,7 +30,7 @@ object EpubImporter {
     const val MAX_TEXT = 20 * 1024 * 1024
     private val textTypes = setOf("application/xhtml+xml", "text/html")
     private val xmlDeclaration = Regex("<!\\s*(doctype|entity)\\b", RegexOption.IGNORE_CASE)
-    private val markupStart = Regex("<[A-Za-z]")
+    private val markupStart = java.util.regex.Pattern.compile("<[A-Za-z]")
     private val inlineWhitespace = Regex("[\\t\\r\\n ]+")
     private val blocks = setOf("p", "div", "br", "li", "h1", "h2", "h3", "section", "article", "blockquote")
     private val ignored = setOf("script", "style", "noscript", "iframe", "object", "embed", "audio", "video", "svg", "math", "img")
@@ -104,7 +104,13 @@ object EpubImporter {
 
     private fun html(bytes: ByteArray): Document {
         val markup = decode(bytes)
-        if (markupStart.findAll(markup).take(30_001).count() > 30_000) error("EPUB XHTML 结构过大。")
+        // Regex.findAll 每次 next 都会为整段输入新建 Matcher，长章在 Android 上代价很高。
+        // 每份 XHTML 独立复用一个匹配器，仍在解析 DOM 前拒绝第 30,001 个起始标签。
+        val tags = markupStart.matcher(markup)
+        var tagCount = 0
+        while (tags.find()) {
+            if (++tagCount > 30_000) error("EPUB XHTML 结构过大。")
+        }
         val page = Jsoup.parse(markup)
         val pending = ArrayDeque<Pair<org.jsoup.nodes.Node, Int>>()
         pending.addLast(page to 0)

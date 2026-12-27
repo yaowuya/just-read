@@ -14,9 +14,24 @@ internal fun LibraryFile.bookForAddition(candidate: Book, newId: () -> String): 
     val url = candidate.url ?: error("没有可用的书籍地址。")
     check(RuleEngine.sameOrigin(source.url, url) && candidate.chapters.isNotEmpty()) { "书籍地址或目录无效。" }
     val prior = books.firstOrNull { it.sourceId == source.url && it.url == url }
-    if (prior != null) return prior.copy(inShelf = true)
+    if (prior != null) {
+        val cover = candidate.coverUrl?.takeIf { RuleEngine.sameOrigin(source.url, it) }
+        return prior.copy(inShelf = true, coverUrl = prior.coverUrl ?: cover)
+    }
     return if (books.any { it.id == candidate.id }) candidate.copy(id = newId()) else candidate
 }
+
+/** 自动入架封面只使用已解析的同源地址，不重新查询目录。 */
+internal fun Book.pendingShelfCoverUrl(): String? {
+    val source = sourceId ?: return null
+    if (!inShelf || coverRevision != 0L || url.isNullOrBlank()) return null
+    return coverUrl?.takeIf { RuleEngine.sameOrigin(source, it) }
+}
+
+/** 下载期间手动换封面、移出书架或换源后，不接受旧结果。 */
+internal fun Book.acceptsShelfCover(before: Book): Boolean =
+    id == before.id && sourceId == before.sourceId && url == before.url &&
+        pendingShelfCoverUrl()?.let { it == before.coverUrl } == true
 
 internal fun coverSampleSize(width: Int, height: Int): Int? {
     if (width !in 1..8192 || height !in 1..8192 || width.toLong() * height > 20_000_000L) return null

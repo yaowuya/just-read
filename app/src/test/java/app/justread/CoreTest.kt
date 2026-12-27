@@ -193,7 +193,22 @@ class CoreTest {
         }
     }
 
-    private fun sampleEpub(): ByteArray {
+    @Test fun epubMarkupBudgetStillRejectsTheFirstExcessOpeningTag() {
+        val bytes = sampleEpub("<html><body><p>正文</p>${"<BR/>".repeat(29_998)}</body></html>")
+        val error = runCatching { EpubImporter.parse(bytes, "test.epub", "book", 1L) }.exceptionOrNull()
+        assertEquals("EPUB XHTML 结构过大。", error?.message)
+    }
+
+    @Test fun epubMarkupCheckKeepsTextAndOrderInLongChapters() {
+        val lines = List(2_000) { "第 $it 段正文" }
+        val bytes = sampleEpub("<html><body>" + lines.joinToString("") { "<p>$it</p>" } + "</body></html>")
+        val imported = EpubImporter.parse(bytes, "test.epub", "book", 1L)
+        assertEquals(lines, imported.paragraphs.values.single())
+    }
+
+    private fun sampleEpub(
+        chapter: String = "<html><body><h1>前赤壁赋</h1><p>清风徐来，水波不兴。</p></body></html>",
+    ): ByteArray {
         val mime = "application/epub+zip".toByteArray()
         val container = """
             <container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>
@@ -206,15 +221,12 @@ class CoreTest {
             <manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>
             <spine><itemref idref="c1"/></spine></package>
         """.trimIndent().toByteArray()
-        val chapter = """
-            <html><body><h1>前赤壁赋</h1><p>清风徐来，水波不兴。</p></body></html>
-        """.trimIndent().toByteArray()
         val out = ByteArrayOutputStream()
         ZipOutputStream(out).use { zip ->
             stored(zip, "mimetype", mime)
             deflated(zip, "META-INF/container.xml", container)
             deflated(zip, "book.opf", opf)
-            deflated(zip, "c1.xhtml", chapter)
+            deflated(zip, "c1.xhtml", chapter.toByteArray())
         }
         return out.toByteArray()
     }

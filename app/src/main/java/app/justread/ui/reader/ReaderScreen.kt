@@ -117,7 +117,7 @@ import app.justread.reader.ChapterTurnTarget
 import app.justread.reader.EdgeTurnConnection
 import app.justread.reader.boundaryTurnAllowed
 import app.justread.reader.chapterTurnTarget
-import app.justread.reader.localProgress
+import app.justread.reader.LocalProgressIndex
 import app.justread.reader.PageSelection
 import app.justread.reader.PageSlice
 import app.justread.reader.anchorOfPage
@@ -130,6 +130,7 @@ import app.justread.reader.readerPageProgress
 import app.justread.reader.scrollSlices
 import app.justread.text.TextRules
 import app.justread.ui.LibraryViewModel
+import app.justread.ui.isNight
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -170,7 +171,7 @@ private data class PreparedLayout(val layout: LandingLayout, val landing: Chapte
 /** 页缓存只留最近几章的预分页结果：整章段落与切片体积大，不能随已读章节无限累积。 */
 private const val PAGE_CACHE_LIMIT = 5
 
-/** 按书库记录和字符锚点打开正文。保存的纸色决定阅读面，归档版本来自本机记录。 */
+/** 按书库记录和字符锚点打开正文。纸色可随应用切换；切换不改变阅读位置。 */
 @Composable
 fun ReaderScreen(
     model: LibraryViewModel,
@@ -183,7 +184,7 @@ fun ReaderScreen(
 ) {
     val snapshot by model.library.collectAsStateWithLifecycle()
     val settings = snapshot.file.settings
-    val tones = readerTones(settings.theme)
+    val tones = readerTones(settings.displayedPaper(isNight()))
     var switchedId by rememberSaveable(bookId) { mutableStateOf<String?>(null) }
     val activeId = switchedId ?: bookId
     val book = snapshot.file.books.find { it.id == activeId }
@@ -630,7 +631,8 @@ private fun ReaderContent(
         )
     )
     val edgeTurnAction by rememberUpdatedState<(Int) -> Unit> { delta -> moveChapter(delta, allowFinish = true) }
-    val edgeTurn = remember(chapter, pages.size) {
+    // 同章查找和目录跳转也会重建 pager，页数未变不代表仍停在原来的边缘。
+    val edgeTurn = remember(pager, pages.size, density) {
         EdgeTurnConnection(
             threshold = with(density) { 64.dp.toPx() },
             canTurn = { canEdgeTurn },
@@ -644,7 +646,11 @@ private fun ReaderContent(
     val currentPage = pager.currentPage.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
     val pageSlices = pages.getOrNull(currentPage).orEmpty()
     val displayAnchor = if (paged && pageSlices.isNotEmpty()) anchorOfPage(pages, currentPage) else anchor
-    val weighted = if (book.finished) null else book.localProgress(chapter, offsets.localFraction(displayAnchor))
+    // 保存位置会生成新的 Book；只在完读状态、目录完整性或章长变化时重建索引。
+    val progressIndex = remember(book.finished, book.remote, book.chapters.size, book.tocCount, book.localChapterLengths) {
+        LocalProgressIndex.from(book)
+    }
+    val weighted = progressIndex?.progress(chapter, offsets.localFraction(displayAnchor))
     val percent = weighted?.let { (it * 100 + .5f).toInt().coerceIn(0, 99) }
         ?: offsets.percent(chapter, chapterCount, displayAnchor, book.finished)
     var showChapterWait by remember(loadAttempt) { mutableStateOf(false) }

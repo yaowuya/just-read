@@ -23,7 +23,9 @@
 | 构建 | 包名 | 构建输出 |
 | --- | --- | --- |
 | Debug | `com.yaowuya.justread.debug` | `app/build/outputs/apk/debug/app-debug.apk` |
-| Release | `com.yaowuya.justread` | `app/build/outputs/apk/release/app-release.apk` |
+| Release | `com.yaowuya.justread.debug` | `app/build/outputs/apk/release/app-release.apk` |
+
+本地 `debug` 与 `release` 共用 `com.yaowuya.justread.debug` 和本机调试签名，可直接覆盖已部署的旧版 `debug` 并保留数据；后续打包递增 `versionCode` 即可高版本覆盖低版本。两者仍与使用独立包名和发布签名的公开版 `com.yaowuya.justread` 隔离。
 
 选择独立测试设备或模拟器验证。用 `adb devices -l` 找到序列号，将下例中的 `SERIAL` 换成对应设备。
 

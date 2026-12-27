@@ -11,7 +11,8 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "com.yaowuya.justread"
+        // 统一使用已部署旧包（0.2.2-debug-f1e8846）的包名，让本地 Debug 与 Release 始终覆盖同一应用。
+        applicationId = "com.yaowuya.justread.debug"
         minSdk = 26
         targetSdk = 36
         versionCode = 5
@@ -21,7 +22,6 @@ android {
 
     buildTypes {
         debug {
-            applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
         }
         release {

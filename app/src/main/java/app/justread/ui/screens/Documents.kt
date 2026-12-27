@@ -2,7 +2,6 @@ package app.justread.ui.screens
 
 import android.content.Context
 import android.net.Uri
-import android.provider.OpenableColumns
 import android.content.ContentValues
 import android.content.Intent
 import android.provider.DocumentsContract
@@ -42,27 +41,4 @@ internal fun saveToDownloads(context: Context, fileName: String, mime: String, b
         runCatching { resolver.delete(uri, null, null) }
         throw error
     }
-}
-
-/** Display name and size of a picked document. Size is -1 when the provider does not report it. */
-internal fun documentInfo(context: Context, uri: Uri): Pair<String, Long> {
-    var name = uri.lastPathSegment ?: "未命名文件"
-    var size = -1L
-    runCatching {
-        context.contentResolver.query(
-            uri,
-            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
-            null,
-            null,
-            null,
-        )?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (nameIndex >= 0 && !cursor.isNull(nameIndex)) name = cursor.getString(nameIndex)
-                val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
-                if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) size = cursor.getLong(sizeIndex)
-            }
-        }
-    }
-    return name to size
 }
