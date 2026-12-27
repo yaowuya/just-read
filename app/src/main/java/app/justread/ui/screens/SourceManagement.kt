@@ -54,7 +54,7 @@ private inline fun List<BookSource>.byNumber(
 
 /** Null means the current results. An empty batch selection must never broaden the scope. */
 internal fun sourceActionTargets(visible: List<BookSource>, selection: Set<String>?): List<BookSource> =
-    if (selection == null) visible else visible.filter { it.url in selection }
+    selectionTargets(visible, selection, BookSource::url)
 
 /** Build the entire UTF-8 document before opening the destination, one definition at a time. */
 internal fun sourceDefinitionBytes(sources: List<BookSource>): ByteArray {

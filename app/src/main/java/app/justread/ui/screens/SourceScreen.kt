@@ -37,7 +37,6 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -73,7 +72,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.justread.R
 import app.justread.data.SourceListChange
-import app.justread.data.hasInvalidMarks
 import app.justread.domain.BookSource
 import app.justread.domain.SourceCheckPlan
 import app.justread.domain.SourceCheckRecord
@@ -107,6 +105,8 @@ private val sourceFilters = listOf(
     "all" to "全部",
     "enabled" to "已启用",
     "disabled" to "已停用",
+    "exploreOn" to "发现已开",
+    "exploreOff" to "发现已关",
     "invalid" to "有失效标记",
     "failed" to "历史失败",
     "unchecked" to "未检测",
@@ -165,15 +165,13 @@ internal fun SourcePage(model: LibraryViewModel, onBack: () -> Unit, initialImpo
     val grouped = file.sourceListGroupByDomain
     var ordered by remember(file.sources, sort, grouped) { mutableStateOf<List<BookSource>?>(null) }
     LaunchedEffect(file.sources, sort, grouped) {
-        selected = selected.intersect(file.sources.mapTo(hashSetOf()) { it.url })
         ordered = withContext(Dispatchers.Default) { file.sourceDisplayOrder() }
     }
     val groups = remember(file.sources) { sourceGroups(file.sources) }
     val activeGroup = if (group == "all" || group in groups) group else "all"
     val rows = ordered ?: file.sources
     val visible = remember(rows, file.checkHistory, query, filter, activeGroup) {
-        val matches = filterSources(rows, file.checkHistory, query, filter, activeGroup)
-        if (filter == "invalid") matches.filter { it.hasInvalidMarks() } else matches
+        filterManagedSources(rows, file.checkHistory, query, filter, activeGroup)
     }
     val domains = remember(grouped, visible) {
         if (grouped) visible.groupBy(::sourceDomain) else mapOf("" to visible)
@@ -181,14 +179,17 @@ internal fun SourcePage(model: LibraryViewModel, onBack: () -> Unit, initialImpo
     val statusByUrl = remember(file.sources, file.checkHistory) {
         file.sources.associate { it.url to sourceStatus(latestCheck(file.checkHistory, it.url)) }
     }
-    androidx.activity.compose.BackHandler(selecting && !importOpen && confirm == null) {
+    fun endSelection() {
         selecting = false
         selected = emptySet()
     }
-    val chosen = remember(visible, selected, selecting) {
-        sourceActionTargets(visible, if (selecting) selected else null)
+    androidx.activity.compose.BackHandler(selecting && !importOpen && confirm == null) { endSelection() }
+    val selection = rememberVisibleSelection(if (selecting) visible else emptyList(), BookSource::url, selected) {
+        selected = it
     }
-    val allSelected = selecting && visible.isNotEmpty() && chosen.size == visible.size
+    val chosen = remember(visible, selection.checked, selecting) {
+        sourceActionTargets(visible, if (selecting) selection.checked else null)
+    }
 
     val context = LocalContext.current
     // Keep the confirmed scope in memory, never put rules or headers in saved instance state.
@@ -240,8 +241,7 @@ internal fun SourcePage(model: LibraryViewModel, onBack: () -> Unit, initialImpo
         scope.launch {
             try {
                 apply()
-                selected = emptySet()
-                selecting = false
+                endSelection()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -291,6 +291,24 @@ internal fun SourcePage(model: LibraryViewModel, onBack: () -> Unit, initialImpo
         )
     }
 
+    fun askExplore(enabled: Boolean) {
+        val targets = chosen.filter { it.enabledExplore != enabled }
+        if (targets.isEmpty()) return
+        val label = if (enabled) "启用发现" else "停用发现"
+        confirm = SourceConfirm(
+            title = "为 ${targets.size} 个书源$label？",
+            body = "只更改发现开关，不影响搜书。" + if (enabled) {
+                "已启用且有发现地址的书源才会显示在发现页。"
+            } else {
+                "这些书源将从发现页隐藏。"
+            },
+            label = label,
+            danger = false,
+            kind = if (enabled) "exploreOn" else "exploreOff",
+            sources = targets,
+        )
+    }
+
     fun askDelete(sources: List<BookSource>) {
         if (sources.isEmpty()) return
         val names = sources.take(4).joinToString("、") { it.name } + if (sources.size > 4) " 等 ${sources.size} 个" else ""
@@ -335,13 +353,10 @@ internal fun SourcePage(model: LibraryViewModel, onBack: () -> Unit, initialImpo
     TaskPage(
         title = "书源管理",
         subtitle = "${file.sources.count { it.enabled }} 个启用 · 共 ${file.sources.size} 个",
-        onBack = onBack,
+        onBack = { if (selecting) endSelection() else onBack() },
         actions = {
             TextButton(
-                onClick = {
-                    selecting = !selecting
-                    selected = emptySet()
-                },
+                onClick = { if (selecting) endSelection() else selecting = true },
                 enabled = progress == null,
             ) {
                 Text(if (selecting) "完成" else "批量")
@@ -362,22 +377,20 @@ internal fun SourcePage(model: LibraryViewModel, onBack: () -> Unit, initialImpo
             if (checks != null) {
                 SourceCheckBar(checks, model::cancelSourceChecks)
             } else if (selecting) {
-                SourceBatchBar(
-                    visibleCount = visible.size,
-                    chosenCount = chosen.size,
-                    allSelected = allSelected,
+                SourceSelectionBar(
+                    selection = selection,
+                    compact = WindowInsets.ime.getBottom(LocalDensity.current) > 0,
                     progress = progress,
-                    onAll = {
-                        selected = if (allSelected) emptySet() else visible.map { it.url }.toSet()
-                    },
+                    onChange = { selected = it },
                 ) { compact ->
                     SourceBatchMenu(
                         compact = compact,
                         enabled = progress == null && chosen.isNotEmpty() && ordered != null && !model.busy,
                         canExport = canExport,
                         checkCount = checkTargets.size,
-                        canClear = chosen.any { it.hasInvalidMarks() },
+                        selection = chosen,
                         onCheck = { askCheck(checkTargets, checkLabel) },
+                        onExplore = ::askExplore,
                         onGroup = { groupAction = it to chosen },
                         onClear = {
                             confirm = SourceConfirm(
@@ -511,7 +524,7 @@ internal fun SourcePage(model: LibraryViewModel, onBack: () -> Unit, initialImpo
                             source = source,
                             status = statusByUrl[source.url] ?: sourceStatus(null),
                             selecting = selecting,
-                            checked = source.url in selected,
+                            checked = source.url in selection.checked,
                             onChecked = { checked ->
                                 selected = if (checked) selected + source.url else selected - source.url
                             },
@@ -592,6 +605,7 @@ internal fun SourcePage(model: LibraryViewModel, onBack: () -> Unit, initialImpo
                         runDelete(sources)
                     }
                     "enable", "disable" -> runToggle(sources, kind == "enable")
+                    "exploreOn", "exploreOff" -> change(sources, SourceListChange.Explore(kind == "exploreOn"))
                     "clear" -> change(sources, SourceListChange.ClearInvalid)
                     "check" -> model.checkSources(sources, pending.label)
                 }
@@ -768,18 +782,18 @@ private fun SourceItem(
     }
 }
 
+/** 书源与订阅定义的底栏。紧凑时将操作放在选择摘要右侧，给列表保留滚动空间。 */
 @Composable
-private fun SourceBatchBar(
-    visibleCount: Int,
-    chosenCount: Int,
-    allSelected: Boolean,
-    progress: Pair<Int, Int>?,
-    onAll: () -> Unit,
+internal fun <K> SourceSelectionBar(
+    selection: VisibleSelection<K>,
+    compact: Boolean,
+    progress: Pair<Int, Int>? = null,
+    onChange: (Set<K>) -> Unit,
     actions: @Composable (compact: Boolean) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val canSelectAll = progress == null && visibleCount > 0
-    val compact = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val canSelectAll = progress == null && selection.visibleCount > 0
+    val allSelected = selection.allChecked
     Surface(color = colors.surface) {
         Column(Modifier.fillMaxWidth()) {
             HorizontalDivider(color = colors.outlineVariant)
@@ -794,7 +808,9 @@ private fun SourceBatchBar(
                         Modifier
                             .weight(1f)
                             .heightIn(min = MinTouchTarget)
-                            .toggleable(allSelected, enabled = canSelectAll, role = Role.Checkbox) { onAll() },
+                            .toggleable(allSelected, enabled = canSelectAll, role = Role.Checkbox) {
+                                onChange(selection.toggleAll())
+                            },
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -805,8 +821,10 @@ private fun SourceBatchBar(
                             color = if (canSelectAll) colors.primary else colors.onSurfaceVariant,
                         )
                     }
+                    TextButton(onClick = { onChange(selection.inverted()) }, enabled = canSelectAll) { Text("反选") }
                     Text(
-                        if (progress != null) "正在处理 ${progress.second} 个" else "已选 $chosenCount / $visibleCount",
+                        if (progress != null) "正在处理 ${progress.second} 个"
+                        else "已选 ${selection.checked.size} / ${selection.visibleCount}",
                         modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant,

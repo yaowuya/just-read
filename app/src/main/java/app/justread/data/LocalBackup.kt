@@ -32,8 +32,12 @@ internal fun restoreArchiveEdition(prior: Book?, saved: Book, chapters: Map<Stri
     if (!saved.knownEdition() || (prior != null && !prior.knownEdition())) return null
     if (chapters.any { (id, lines) -> chapterDigests[id] != digest(lines.joinToString("\u001e")) }) return null
     if (saved.chapters.take(2).any { it.id !in chapters }) return null
-    if (prior != null && (saved.lastOpenedAt ?: 0L) <= (prior.lastOpenedAt ?: 0L)) return prior
+    if (prior != null && (saved.lastOpenedAt ?: 0L) <= (prior.lastOpenedAt ?: 0L)) {
+        // 修改整书备注不会更新时间戳。保留较新进度的同时，仍需补入此前为空的备注。
+        return if (prior.remark.isBlank() && saved.remark.isNotBlank()) prior.copy(remark = saved.remark) else prior
+    }
     return saved.copy(tocCount = prior?.tocCount ?: saved.tocCount, addedAt = prior?.addedAt ?: saved.addedAt,
+        remark = prior?.remark?.ifBlank { saved.remark } ?: saved.remark,
         chapters = saved.chapters.map { it.copy(cached = it.id in chapters, paragraphCount = chapters[it.id]?.size ?: 0) })
 }
 

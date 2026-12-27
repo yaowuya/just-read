@@ -11,6 +11,15 @@ data class ImportedBook(
 
 object TxtImporter {
     const val MAX_BYTES = 2 * 1024 * 1024
+    private const val TXT_ORIGIN = "由你导入的本地 TXT，未上传到任何服务器。"
+
+    /** 旧版 TXT 没有单独记录标题来源。只在本导入器生成的书中跳过合成标题，不猜测 EPUB 章名。 */
+    internal fun generatedHeading(book: Book, index: Int): Boolean {
+        if (book.provenance != TXT_ORIGIN) return false
+        val title = book.chapters[index].title
+        return if (index == 0) title == "正文" || title == "引言" else title == "正文 · ${index + 1}"
+    }
+
     private val heading = Regex(
         """^(第[零〇一二三四五六七八九十百千万两0-9]{1,12}[章节卷回部集篇].{0,45}|(?:序言|前言|后记|尾声|楔子)(?:\s.*)?)$""",
     )
@@ -78,7 +87,7 @@ object TxtImporter {
                 category = "本地",
                 coverStyle = 5,
                 sourceLabel = "本地导入",
-                provenance = "由你导入的本地 TXT，未上传到任何服务器。",
+                provenance = TXT_ORIGIN,
                 addedAt = now,
                 chapters = metas,
             ),

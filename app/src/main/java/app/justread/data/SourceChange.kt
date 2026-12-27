@@ -393,7 +393,7 @@ internal fun LibraryFile.rebindBook(
         coverRevision = resolvedCoverRevision,
         chapterIndex = target, paragraphIndex = paragraph, characterOffset = offset, chapterFraction = fraction.coerceIn(0f, 1f),
         lastOpenedAt = current.lastOpenedAt, groupIds = current.groupIds, addedAt = current.addedAt,
-        pinned = current.pinned,
+        pinned = current.pinned, remark = current.remark,
         finished = current.finished && options.migrateReadingProgress && !hasNewReadableTail(current, candidate, target),
         inShelf = true,
         chapters = candidate.chapters.mapIndexed { i, chapter ->

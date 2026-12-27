@@ -154,6 +154,7 @@ fun JustReadRoot(model: LibraryViewModel) {
                                 onAbout = { nav.navigate("about") },
                                 onBackup = { nav.navigate("backup") },
                                 onRss = { nav.navigate("rss") },
+                                onMedia = { nav.navigate("media") },
                                 onSettings = { nav.navigate("settings") },
                                 onSearch = { nav.navigate("search") },
                                 onDetails = nav::details,
@@ -203,6 +204,7 @@ fun JustReadRoot(model: LibraryViewModel) {
                         composable("about") { AboutReading(onBack = { nav.popBackStack() }) }
                         composable("backup") { BackupScreen(model, onBack = { nav.popBackStack() }) }
                         composable("rss") { RssScreen(model, onBack = { nav.popBackStack() }) }
+                        composable("media") { app.justread.ui.media.LocalMediaPage(model) { nav.popBackStack() } }
                         composable("settings") {
                             SettingsPage(model, onBack = { nav.popBackStack() }, onSources = { nav.navigate("sources") },
                                 onBackup = { nav.navigate("backup") })

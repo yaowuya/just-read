@@ -68,6 +68,8 @@ data class Book(
     val localChapterLengths: List<Int> = emptyList(),
     // Variables a source kept with @put, scoped to this book and source.
     val sourceVariables: Map<String, String> = emptyMap(),
+    /** 用户给整本书的私人备注，不是书源简介，也不作为网络查询参数。 */
+    val remark: String = "",
 ) {
     val remote: Boolean get() = sourceId != null || (archiveKey == null && !url.isNullOrBlank())
     val progressLabel: String
@@ -121,12 +123,22 @@ data class ReaderSettings(
     val margin: Float = 26f,
     val autoHideTools: Boolean = true,
     val autoNightPaper: Boolean = true,
+    val volumePageTurn: Boolean = false,
+    val reverseVolume: Boolean = false,
+    val verticalPageTurn: Boolean = false,
+    val keepScreenOn: Boolean = false,
+    val instantPageTurn: Boolean = false,
+    /** 空串沿用旧版左右热区。自定义时按行保存九个动作，中央始终可以唤起菜单。 */
+    val tapZones: String = "",
+    val quickTools: String = DEFAULT_QUICK_TOOLS,
 ) {
     /** 应用进入夜晚时可临时使用夜读纸色，不改写手选纸色。 */
     fun displayedPaper(appNight: Boolean): String = if (autoNightPaper && appNight) "dark" else theme
 
     fun clamped(): ReaderSettings = copy(
         theme = theme.takeIf { it in THEMES } ?: "paper",
+        tapZones = tapZones.takeIf { it.validTapZones() }.orEmpty(),
+        quickTools = quickTools.takeIf { it.validQuickTools() } ?: DEFAULT_QUICK_TOOLS,
         flow = if (flow == "scrolling") "scrolling" else "paged",
         fontSize = fontSize.takeIf(Float::isFinite)?.coerceIn(16f, 32f) ?: DEFAULT_FONT,
         lineHeight = lineHeight.takeIf(Float::isFinite)?.coerceIn(1.4f, 2.4f) ?: DEFAULT_LINE,
@@ -173,6 +185,10 @@ data class ActivityEntry(
     val chapterId: String,
     val type: String,
     val at: Long,
+    /** 只累计正文在前台的时间。null 是旧版足迹，不能误算成零时长。 */
+    val durationMillis: Long? = null,
+    /** 跨日续记的初始足迹，不要求它仍在最近 200 条记录中。 */
+    val continuedFrom: String? = null,
 )
 
 /** 用户的本机书库。新库直接进入空书架，旧文件保留原书籍与阅读记录。 */
@@ -211,6 +227,9 @@ data class LibraryFile(
     val changeSource: ChangeSourceSettings = ChangeSourceSettings(),
     // 仅保存已在本机出现过的旧版归档目录，以便恢复另一版本后仍能切回原文。
     val archiveEditions: Map<String, List<Book>> = emptyMap(),
+    val shelfColumns: Int = 0,
+    // 本机选择的媒体只保存文档标识摘要与上次位置，不持久化文档权限，不进入文字书备份。
+    val mediaPositions: List<MediaPosition> = emptyList(),
 ) {
     /** 明确选择三项外观之一，不改写保存在 settings.theme 中的手选纸色。 */
     internal fun withAppearance(mode: String): LibraryFile {

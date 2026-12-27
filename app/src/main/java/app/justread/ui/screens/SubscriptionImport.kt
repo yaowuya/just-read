@@ -44,21 +44,25 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/** 导入订阅定义或导出当前范围。批量模式由调用方传入可见的选中项，空选择禁用导出。 */
 @Composable
 internal fun SubscriptionFileActions(
     model: LibraryViewModel,
-    saved: List<SubscriptionDef>,
+    exportRows: List<SubscriptionDef>,
+    filtered: Boolean,
+    onFinishSelection: (() -> Unit)?,
     onPreview: (SubscriptionPreview.Definitions) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var showInput by rememberSaveable { mutableStateOf(false) }
     var paste by remember { mutableStateOf("") }
-    var writing by rememberSaveable { mutableStateOf(false) }
+    // 文件选择期间固定导出范围。避免把带地址的定义写入 Bundle，重建后也不能回退到导出全部。
+    var pendingExport by remember { mutableStateOf<List<SubscriptionDef>?>(null) }
     var picking by rememberSaveable { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    val enabled = !busy && !writing && !picking && !model.busy
+    val enabled = !busy && pendingExport == null && !picking && !model.busy
 
     fun preview(read: () -> List<SubscriptionDef>) {
         busy = true
@@ -88,9 +92,13 @@ internal fun SubscriptionFileActions(
         }
     }
     val exporter = rememberLauncherForActivityResult(CreateLocalDocument("application/json")) { uri ->
-        if (!writing) return@rememberLauncherForActivityResult
-        writing = false
+        val saved = pendingExport
+        pendingExport = null
         if (uri == null) return@rememberLauncherForActivityResult
+        if (saved.isNullOrEmpty()) {
+            model.message = "导出范围已失效，请重新选择。"
+            return@rememberLauncherForActivityResult
+        }
         busy = true
         scope.launch {
             try {
@@ -105,16 +113,25 @@ internal fun SubscriptionFileActions(
             }
         }
     }
-    TextButton(onClick = { error = null; showInput = true }, enabled = enabled) { Text("导入") }
-    TextButton(enabled = enabled && saved.isNotEmpty(), onClick = {
-        writing = true
+    if (onFinishSelection == null) {
+        TextButton(onClick = { error = null; showInput = true }, enabled = enabled) { Text("导入") }
+    } else {
+        TextButton(onClick = onFinishSelection) { Text("完成") }
+    }
+    val exportLabel = when {
+        onFinishSelection != null -> "导出所选"
+        filtered -> "导出结果"
+        else -> "导出全部"
+    }
+    TextButton(enabled = enabled && exportRows.isNotEmpty(), onClick = {
+        pendingExport = exportRows
         try {
             exporter.launch("只看书-订阅定义.json")
         } catch (_: Exception) {
-            writing = false
+            pendingExport = null
             model.message = "无法打开系统文件选择器。"
         }
-    }) { Text("导出全部") }
+    }) { Text(exportLabel) }
     if (showInput) {
         AlertDialog(
             onDismissRequest = { if (!busy) showInput = false },

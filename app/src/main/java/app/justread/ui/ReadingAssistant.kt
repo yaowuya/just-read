@@ -27,6 +27,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.justread.domain.Book
+import app.justread.ui.screens.historyChapterIndex
 
 private enum class RecapMode(val label: String) {
     Passage("当前段落"), History("阅读回顾"), Prompts("阅读提示"),
@@ -59,8 +60,10 @@ internal fun ReadingAssistant(
     val notes = library.file.notes.filter { it.bookId == book.id &&
         (it.chapterIndex < chapterIndex || (it.chapterIndex == chapterIndex && it.paragraphIndex <= paragraphIndex)) && !it.isBookmark
     }.sortedByDescending { it.createdAt }
-    val visits = library.file.activities.filter { it.bookId == book.id && it.sourceId == book.sourceId && it.chapterIndex <= chapterIndex }
-        .map { it.chapterId }.distinct().size
+    val visits = androidx.compose.runtime.remember(current, library.file.activities, chapterIndex) {
+        if (current == null) 0 else library.file.activities.mapNotNull { current.historyChapterIndex(it) }
+            .filter { it <= chapterIndex }.distinct().size
+    }
     val reference = if (raw.isNotBlank() && sameChapter) "${chapter.title} · 第 ${paragraphIndex + 1} 段" else "本机暂无可核对的原文"
     val quote = shorten(raw, 90)
     val paragraphs = when (mode) {

@@ -42,54 +42,84 @@ object TextRules {
         return !matches(rule.scopeExclude) && (rule.scope.isBlank() || matches(rule.scope))
     }
 
-    fun apply(text: String, rules: List<TextRule>, book: Book, title: Boolean, clean: Boolean): String {
-        if (!clean || text.length > MAX_INPUT) return text
+    /** 章名、搜索和朗读只需要替换结果，不保留锚点映射。 */
+    fun apply(text: String, rules: List<TextRule>, book: Book, title: Boolean, clean: Boolean): String =
+        if (clean) transform(text, rules, book, title, null) else text
+
+    /** 与正文净化共用同一次匹配。规则失败时同时丢弃此前的替换和位移。 */
+    internal fun paragraph(raw: String, rules: List<TextRule>, book: Book, clean: Boolean): ReaderParagraph {
+        if (!clean) return ReaderParagraph(raw)
+        val text = raw.trim()
+        val leading = if (text.length == raw.length) 0 else raw.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
+        if (rules.isEmpty()) return ReaderParagraph(text, leading)
+        val changes = mutableListOf<RuleOffsets>()
+        val displayed = transform(text, rules, book, false, changes)
+        return ReaderParagraph(displayed, leading, changes)
+    }
+
+    private fun transform(
+        text: String, rules: List<TextRule>, book: Book, title: Boolean, changes: MutableList<RuleOffsets>?,
+    ): String {
+        if (text.length > MAX_INPUT) return text
         var current = text
         val ordered = rules.filter { it.bookId == null } + rules.filter { it.bookId != null }
         for (rule in ordered) {
             if (!applies(rule, book, title)) continue
+            val offsets = changes?.let { RuleOffsets() }
             current = try {
-                one(current, rule)
+                one(current, rule, offsets)
             } catch (_: IllegalStateException) {
+                changes?.clear()
                 return text
             }
+            if (offsets != null && !offsets.isEmpty) changes?.add(offsets)
         }
         return current
     }
 
-    private fun one(input: String, rule: TextRule): String {
-        if (!rule.isRegex) {
-            val out = if (rule.firstOnly) input.replaceFirst(rule.needle, rule.replacement)
-            else input.replace(rule.needle, rule.replacement)
-            if (out.length > MAX_OUTPUT) error("替换结果超过安全限制。")
-            return out
+    private fun one(input: String, rule: TextRule, offsets: RuleOffsets?): String {
+        val output = StringBuilder()
+        var cursor = 0
+        fun replace(start: Int, end: Int, value: String) {
+            if (output.length + start - cursor + value.length > MAX_OUTPUT) error("替换结果超过安全限制。")
+            output.append(input, cursor, start).append(value)
+            offsets?.record(input, start, end, value)
+            cursor = end
         }
-        val expression = Regex(rule.needle)
-        val matches = expression.findAll(
+        if (rule.isRegex) {
+            replaceRegex(input, rule, ::replace)
+        } else {
+            if (rule.needle.isEmpty()) error("替换匹配不能为空。")
+            while (true) {
+                val start = input.indexOf(rule.needle, cursor)
+                if (start < 0) break
+                replace(start, start + rule.needle.length, rule.replacement)
+                if (rule.firstOnly) break
+            }
+        }
+        if (cursor == 0) return input
+        if (output.length + input.length - cursor > MAX_OUTPUT) error("替换结果超过安全限制。")
+        return output.append(input, cursor, input.length).toString()
+    }
+
+    private fun replaceRegex(input: String, rule: TextRule, replace: (Int, Int, String) -> Unit) {
+        val matches = Regex(rule.needle).findAll(
             BudgetedSequence(input, budget = BudgetedSequence.Budget(ContentReplacement.WORK_BUDGET)),
         )
-        if (rule.firstOnly) {
-            val match = matches.firstOrNull() ?: return input
-            if (match.value.isEmpty()) error("替换匹配不能为空。")
-            val replaced = ContentReplacement.replaceMatches(
-                match.value,
-                sequenceOf(match),
-                rule.replacement,
-                MAX_OUTPUT,
-                matchLimit = 1,
-                rejectEmptyMatches = true,
-            )
-            val out = input.replaceRange(match.range, replaced)
-            if (out.length > MAX_OUTPUT) error("替换结果超过安全限制。")
-            return out
+        for ((index, match) in matches.withIndex()) {
+            if (index >= ContentReplacement.MAX_MATCHES) error("替换次数超过安全限制。")
+            if (match.range.isEmpty()) error("替换匹配不能为空。")
+            replace(match.range.first, match.range.last + 1, replacement(match, rule.replacement))
+            if (rule.firstOnly) break
         }
-        return ContentReplacement.replaceMatches(
-            input,
-            matches,
-            rule.replacement,
-            MAX_OUTPUT,
-            rejectEmptyMatches = true,
-        )
+    }
+
+    private fun replacement(match: MatchResult, template: String): String {
+        if ('$' !in template) return template
+        // 复用分组展开语义。传入的是匹配子串，范围也必须相对该子串，尤其是非段首的 firstOnly。
+        val matchedText = match.value
+        val local = object : MatchResult by match { override val range = matchedText.indices }
+        return ContentReplacement.replaceMatches(matchedText, sequenceOf(local), template, MAX_OUTPUT)
     }
 
     private fun terms(scope: String): List<String> =

@@ -14,7 +14,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -39,6 +42,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -61,7 +65,7 @@ import kotlinx.coroutines.withContext
 internal val subscriptionTypes = mapOf(0 to "书源", 1 to "RSS", 2 to "替换规则", 3 to "自动识别")
 private val pageSlot = Regex("""\{\{\s*page\s*\}\}""")
 
-/** Opening this screen never initiates a network request. */
+/** 只在本地筛选和管理订阅。批量导出和删除限当前勾选项，用户主动获取或读取时才联网。 */
 @Composable
 internal fun SubscriptionsPage(model: LibraryViewModel, onBack: () -> Unit) {
     val snapshot by model.library.collectAsStateWithLifecycle()
@@ -69,6 +73,7 @@ internal fun SubscriptionsPage(model: LibraryViewModel, onBack: () -> Unit) {
     var showDefinitions by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var type by rememberSaveable { mutableIntStateOf(-1) }
+    var updateMark by rememberSaveable { mutableStateOf<Boolean?>(null) }
     var openedUrl by rememberSaveable { mutableStateOf<String?>(null) }
     var deletingSource by remember { mutableStateOf<RssSource?>(null) }
     var deletingDef by remember { mutableStateOf<SubscriptionDef?>(null) }
@@ -92,15 +97,20 @@ internal fun SubscriptionsPage(model: LibraryViewModel, onBack: () -> Unit) {
         }
     }
 
-    val needle = query.trim()
-    val sources = file.rssSources.filter {
-        it.name.contains(needle, true) || it.url.contains(needle, true) || it.group.contains(needle, true)
-    }.sortedBy { it.customOrder }
-    val definitions = file.subscriptions.filter {
-        (type == -1 || it.type == type) && (it.name.contains(needle, true) || it.url.contains(needle, true))
-    }.sortedBy { it.customOrder }
-    val visibleSelection = definitions.filter { it.id in selectedIds }
-    val canMove = needle.isEmpty() && type == -1
+    val sources = remember(file.rssSources, query) {
+        val needle = query.trim()
+        file.rssSources.filter {
+            it.name.contains(needle, true) || it.url.contains(needle, true) || it.group.contains(needle, true)
+        }.sortedBy { it.customOrder }
+    }
+    val definitions = remember(file.subscriptions, query, type, updateMark) {
+        filterSubscriptions(file.subscriptions, query, type, updateMark)
+    }
+    val selection = rememberVisibleSelection(if (selecting) definitions else emptyList(), SubscriptionDef::id, selectedIds) {
+        selectedIds = it
+    }
+    val targets = selectionTargets(definitions, if (selecting) selection.checked else null, SubscriptionDef::id)
+    val filtered = query.isNotBlank() || showDefinitions && (type != -1 || updateMark != null)
     fun endSelection() { selectedIds = emptySet(); selecting = false }
     androidx.activity.compose.BackHandler(selecting) { endSelection() }
     val hasSaved = if (showDefinitions) file.subscriptions.isNotEmpty() else file.rssSources.isNotEmpty()
@@ -111,9 +121,30 @@ internal fun SubscriptionsPage(model: LibraryViewModel, onBack: () -> Unit) {
         batch = preview
     }
 
-    TaskPage(title = "订阅", onBack = onBack, actions = {
-        if (showDefinitions) SubscriptionFileActions(model, file.subscriptions, ::reviewLocal)
-    }) {
+    TaskPage(
+        title = "订阅",
+        onBack = { if (selecting) endSelection() else onBack() },
+        actions = {
+            if (showDefinitions) SubscriptionFileActions(
+                model = model,
+                exportRows = targets,
+                filtered = filtered,
+                onFinishSelection = if (selecting) ::endSelection else null,
+                onPreview = ::reviewLocal,
+            )
+        },
+        bottomBar = {
+            if (selecting) {
+                SourceSelectionBar(selection, compact = true, onChange = { selectedIds = it }) {
+                    TextButton(
+                        onClick = { pendingRemoval = targets },
+                        enabled = targets.isNotEmpty() && !model.busy,
+                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    ) { Text("删除") }
+                }
+            }
+        },
+    ) {
         Column(Modifier.fillMaxSize()) {
             ChipRow(
                 options = listOf(false, true), selected = showDefinitions,
@@ -158,35 +189,48 @@ internal fun SubscriptionsPage(model: LibraryViewModel, onBack: () -> Unit) {
                                     { subscriptionTypes[it] ?: "全部" }, { type = it })
                             }
                             item {
+                                ChipRow(
+                                    options = listOf(null, true, false),
+                                    selected = updateMark,
+                                    label = { when (it) {
+                                        null -> "全部标记"
+                                        true -> "有自动更新标记"
+                                        false -> "无自动更新标记"
+                                    } },
+                                    onSelect = { updateMark = it },
+                                )
+                            }
+                            if (!selecting) item {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    TextButton(onClick = { if (selecting) endSelection() else selecting = true }) {
-                                        Text(if (selecting) "完成" else "批量管理")
-                                    }
-                                    if (selecting) {
-                                        TextButton(onClick = { selectedIds = definitions.map { it.id }.toSet() }) { Text("选中筛选项") }
-                                        TextButton(enabled = visibleSelection.isNotEmpty() && !model.busy,
-                                            onClick = { pendingRemoval = visibleSelection }) { Text("删除选中 (${visibleSelection.size})") }
+                                    Text("${definitions.size} 条定义", Modifier.weight(1f),
+                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    TextButton(onClick = { selecting = true }, enabled = hasResults && !model.busy) {
+                                        Text("批量管理")
                                     }
                                 }
                             }
                         }
                         items(definitions, key = { it.id }) { def ->
                             if (selecting) {
-                                val checked = def.id in selectedIds
-                                Row(Modifier.fillMaxWidth().clickable {
-                                    selectedIds = if (checked) selectedIds - def.id else selectedIds + def.id
-                                }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    androidx.compose.material3.Checkbox(checked, null)
-                                    Column {
-                                        Text(def.name)
+                                val checked = def.id in selection.checked
+                                Row(
+                                    Modifier.fillMaxWidth().toggleable(checked, role = Role.Checkbox) {
+                                        selectedIds = if (it) selectedIds + def.id else selectedIds - def.id
+                                    }.padding(vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Checkbox(checked, onCheckedChange = null)
+                                    Column(Modifier.weight(1f)) {
+                                        Text(def.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                         Text(def.url, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                             style = MaterialTheme.typography.bodySmall)
                                     }
                                 }
                             } else SubscriptionCard(
                                 model = model, def = def,
-                                moveUp = canMove && def != definitions.first(),
-                                moveDown = canMove && def != definitions.last(),
+                                moveUp = !filtered && def != definitions.first(),
+                                moveDown = !filtered && def != definitions.last(),
                                 onFetch = { fetch(def) },
                                 onDelete = { deletingDef = def },
                             )
@@ -198,7 +242,6 @@ internal fun SubscriptionsPage(model: LibraryViewModel, onBack: () -> Unit) {
                     }
                     if (!hasResults) {
                         item {
-                            val filtered = query.isNotBlank() || showDefinitions && type != -1
                             EmptyState(
                                 icon = R.drawable.ic_design_source,
                                 title = when {
@@ -207,12 +250,18 @@ internal fun SubscriptionsPage(model: LibraryViewModel, onBack: () -> Unit) {
                                     else -> "还没有订阅"
                                 },
                                 text = when {
-                                    filtered -> "试试其他名称或地址。"
+                                    filtered -> "试试其他关键词，或重置筛选。"
                                     showDefinitions -> "添加定义后，可以按需获取书源、RSS 或替换规则。"
                                     else -> "添加一个 RSS 或 Atom 地址，或从 JSON 保存订阅源。"
                                 },
                             ) {
-                                if (filtered) TextButton(onClick = { query = ""; type = -1 }) { Text("重置筛选") }
+                                if (filtered) TextButton(onClick = {
+                                    query = ""
+                                    if (showDefinitions) {
+                                        type = -1
+                                        updateMark = null
+                                    }
+                                }) { Text("重置筛选") }
                             }
                         }
                     }

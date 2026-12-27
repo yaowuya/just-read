@@ -1,8 +1,8 @@
 package app.justread.ui.screens
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -20,11 +20,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -46,6 +49,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -60,6 +66,8 @@ import app.justread.reader.draftKey
 import app.justread.ui.DesignIcon
 import app.justread.ui.IconAction
 import app.justread.ui.LibraryViewModel
+import app.justread.ui.PrimaryButton
+import app.justread.ui.SecondaryButton
 import app.justread.ui.SegmentedChoice
 import app.justread.ui.TextActionButton
 import app.justread.ui.theme.SearchFieldRadius
@@ -82,7 +90,11 @@ internal data class NoteRecord(
     val chapterIndex: Int? = null,
     val quote: String = note.quote,
 ) {
+    // 摘记和标注来自两个集合，即使编号相同也必须能独立勾选。
+    val selectionKey: String get() = "$kind:${note.id}"
     val isBookmark get() = mark == null && note.isBookmark
+    // 失效的整段标注只有提示，选区标注仍保留当时保存的文字。
+    val hasExcerpt get() = mark == null || mark.selectedText != null || chapterIndex != null
     val kind get() = when {
         mark != null -> "标注"
         isBookmark -> "书签"
@@ -161,10 +173,9 @@ internal suspend fun resolveNoteRecords(
 }
 
 /**
- * Groups saved notes and marks separately from bookmarks. Search and book filters also limit
- * exports. Entries with verified positions can jump to the original passage, and the editor keeps drafts.
+ * 两个标签页共用搜索、书籍范围和多选。分组只改变显示顺序，回跳仍取已核对的锚点。
+ * 编辑草稿和删除撤销沿用原记录，导出仅使用已保存内容。
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun NotesPage(
     model: LibraryViewModel,
@@ -174,16 +185,18 @@ internal fun NotesPage(
 ) {
     val snapshot by model.library.collectAsStateWithLifecycle()
     val file = snapshot.file
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var tab by rememberSaveable { mutableStateOf("notes") }
     var query by rememberSaveable { mutableStateOf("") }
     var bookFilter by rememberSaveable { mutableStateOf("") }
+    var grouping by rememberSaveable { mutableStateOf(NoteGrouping.Recent) }
+    var selecting by rememberSaveable(bookId) { mutableStateOf(false) }
+    // 允许跨标签勾选。切换筛选范围时留下多选模式，但不带入旧选择。
+    var checked by rememberSaveable(bookId, selecting, query, bookFilter) { mutableStateOf(emptySet<String>()) }
     var editId by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingDelete by remember { mutableStateOf<NoteRecord?>(null) }
     val markRemoval = remember { MarkRemoval() }
     var undoNote by remember { mutableStateOf<Note?>(null) }
-    var pendingExport by remember { mutableStateOf<String?>(null) }
 
     val booksById = remember(file.books) { file.books.associateBy { it.id } }
     var records by remember(bookId, file.books, file.notes, file.marks, file.settings.cleanText, file.textRules) { mutableStateOf<List<NoteRecord>?>(null) }
@@ -194,46 +207,33 @@ internal fun NotesPage(
     val choices = remember(scoped, booksById) { bookFilterOptions(scoped.map { it.note.bookId }, booksById) }
     val activeBook = bookFilter.takeIf { it in choices }.orEmpty()
     val needle = query.trim()
-    val filtered = scoped.filter { record ->
-        val note = record.note
-        val book = booksById[note.bookId]
-        val chapter = record.chapterIndex?.let { book?.chapters?.getOrNull(it) }
-        (activeBook.isBlank() || note.bookId == activeBook) &&
-            (needle.isEmpty() || book?.title?.contains(needle, true) == true || chapter?.title?.contains(needle, true) == true ||
-                record.quote.contains(needle, true) || note.body.contains(needle, true))
+    val filtered = remember(scoped, booksById, activeBook, needle) {
+        filterNoteRecords(scoped, booksById, activeBook, needle)
     }
-    val (bookmarks, thoughts) = filtered.partition { it.isBookmark }
+    val (bookmarks, thoughts) = remember(filtered) { filtered.partition { it.isBookmark } }
     val list = if (tab == "bookmarks") bookmarks else thoughts
     val noteLabel = if (scoped.any { it.mark != null }) "摘记与标注" else "摘记"
-
-    val exporter = rememberLauncherForActivityResult(CreateLocalDocument("text/markdown")) { uri: Uri? ->
-        val text = pendingExport
-        pendingExport = null
-        if (uri == null || text == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            val saved = withContext(Dispatchers.IO) {
-                runCatching {
-                    writeDocument(context, uri, text.toByteArray(Charsets.UTF_8))
-                }.isSuccess
-            }
-            model.message = if (saved) "笔记与书签已导出。" else "导出失败，请检查目标位置后重试。"
-        }
-    }
-
-    fun exportRecords() {
-        if (filtered.isEmpty()) {
-            model.message = "还没有可以导出的记录。"
-            return
-        }
-        pendingExport = notesExportText(filtered.map { it.forExport() }, file.books)
-        exporter.launch("只看书_笔记与书签.md")
-    }
+    val sections = remember(list, booksById, grouping) { groupNoteRecords(list, booksById, grouping) }
+    val exportable = remember(filtered, checked, selecting) { notesForExport(filtered, checked.takeIf { selecting }) }
+    val title = if (bookId == null) "我的笔记" else "本书笔记"
+    BackHandler(enabled = selecting) { selecting = false }
 
     TaskPage(
-        title = if (bookId == null) "我的笔记" else "本书笔记",
-        onBack = onBack,
+        title = if (selecting) "已选 ${exportable.size} 条" else title,
+        subtitle = if (selecting) "可跨标签勾选，更改搜索或书籍会清空选择。" else null,
+        onBack = { if (selecting) selecting = false else onBack() },
         actions = {
-            if (records != null) IconAction(R.drawable.ic_design_download, "导出笔记与书签") { exportRecords() }
+            if (selecting || filtered.isNotEmpty()) {
+                TextActionButton(if (selecting) "取消" else "多选", { selecting = !selecting })
+            }
+            NoteExportAction(
+                model = model,
+                records = exportable.takeIf { records != null },
+                books = booksById,
+                checkedOnly = selecting,
+                bookTitle = choices[bookId ?: activeBook] ?: "已移除的书籍",
+                query = needle,
+            )
         },
         bottomBar = {
             markRemoval.Controls(model)
@@ -275,6 +275,9 @@ internal fun NotesPage(
             if (bookId == null && (choices.size > 2 || activeBook.isNotEmpty())) {
                 item { ChipRow(choices.keys.toList(), activeBook, { choices.getValue(it) }, { bookFilter = it }) }
             }
+            if (scoped.isNotEmpty()) {
+                item { ChipRow(NoteGrouping.entries, grouping, { it.label }, { grouping = it }) }
+            }
             if (list.isEmpty() && records != null) {
                 item {
                     val searching = needle.isNotEmpty() || activeBook.isNotBlank()
@@ -299,12 +302,15 @@ internal fun NotesPage(
                     }
                 }
             } else {
-                items(list, key = { "${it.kind}:${it.note.id}" }) { record ->
+                noteSections(sections) { record ->
                     val note = record.note
                     val book = booksById[note.bookId]
+                    val key = record.selectionKey
                     NoteCard(
                         record = record,
                         book = book,
+                        checked = if (selecting) key in checked else null,
+                        onCheck = { checked = if (it) checked + key else checked - key },
                         hasDraft = record.mark == null && !note.draft(file.noteDrafts).isNullOrBlank(),
                         onOpen = {
                             if (record.mark != null) {
@@ -369,10 +375,104 @@ internal fun NotesPage(
     }
 }
 
+private fun LazyListScope.noteSections(sections: List<NoteSection>, content: @Composable (NoteRecord) -> Unit) {
+    for (section in sections) {
+        if (section.bookTitle != null) {
+            val title = listOfNotNull(section.bookTitle, section.chapterTitle).joinToString(" · ")
+            item { SectionLabel("$title · ${section.records.size} 条", Modifier.semantics { heading() }) }
+        }
+        items(section.records, key = { it.selectionKey }) { content(it) }
+    }
+}
+
+/** 文件选择器返回后只写出确认时的快照，不重新查询书库或扩大导出范围。 */
+@Composable
+private fun NoteExportAction(
+    model: LibraryViewModel,
+    records: List<NoteRecord>?,
+    books: Map<String, Book>,
+    checkedOnly: Boolean,
+    bookTitle: String,
+    query: String,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var showSheet by rememberSaveable { mutableStateOf(false) }
+    var pending by remember { mutableStateOf<NoteExport?>(null) }
+    val exporter = rememberLauncherForActivityResult(CreateLocalDocument("text/markdown")) { uri: Uri? ->
+        val export = pending
+        pending = null
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (export == null) {
+            model.message = "导出内容已失效，请重新选择。"
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                runCatching { writeDocument(context, uri, export.markdown().toByteArray(Charsets.UTF_8)) }.isSuccess
+            }
+            // 选取器返回后用户可能已经重新勾选；写入完成只能反馈本次结果，不能更改下一批的范围。
+            model.message = if (saved) "已导出 ${export.count} 条记录。" else "导出失败，请检查目标位置后重试。"
+        }
+    }
+    if (records == null) return
+    IconAction(R.drawable.ic_design_download, if (checkedOnly) "导出已选记录" else "导出笔记与书签") {
+        if (records.isNotEmpty()) showSheet = true
+        else model.message = if (checkedOnly) "请先勾选要导出的记录。" else "还没有可以导出的记录。"
+    }
+    if (showSheet) {
+        NoteExportSheet(records, checkedOnly, bookTitle, query, onClose = { showSheet = false }) { collection ->
+            val export = NoteExport(records, books, collection)
+            showSheet = false
+            pending = export
+            try {
+                exporter.launch(export.fileName)
+            } catch (_: Exception) {
+                pending = null
+                model.message = "无法打开系统文件选择器。"
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun NoteExportSheet(
+    records: List<NoteRecord>,
+    checkedOnly: Boolean,
+    bookTitle: String,
+    query: String,
+    onClose: () -> Unit,
+    onExport: (collection: Boolean) -> Unit,
+) {
+    val marks = records.count { it.mark != null }
+    val bookmarks = records.count { it.isBookmark }
+    val notes = records.size - marks - bookmarks
+    val sheetState = rememberBottomSheetState(
+        initialValue = SheetValue.Hidden,
+        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+    )
+    ModalBottomSheet(onDismissRequest = onClose, sheetState = sheetState, containerColor = MaterialTheme.colorScheme.surface) {
+        SheetFrame(title = "导出 Markdown", onClose = onClose) {
+            val range = if (checkedOnly) "仅导出已勾选的记录" else "导出两个标签页的筛选结果"
+            Text("$range · 共 ${records.size} 条", style = MaterialTheme.typography.titleSmall)
+            val filter = if (query.isEmpty()) bookTitle else "$bookTitle · 搜索「$query」"
+            Text("当前筛选 · $filter", style = MaterialTheme.typography.bodyMedium)
+            Text("摘记 $notes 条 · 标注 $marks 条 · 书签 $bookmarks 个", style = MaterialTheme.typography.bodyMedium)
+            Text("只导出已保存的内容，不含草稿。", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            PrimaryButton("摘抄集 · 按书籍和章节", { onExport(true) }, Modifier.fillMaxWidth(), enabled = records.isNotEmpty())
+            SecondaryButton("原格式 · 按摘记和书签", { onExport(false) }, Modifier.fillMaxWidth(), enabled = records.isNotEmpty())
+        }
+    }
+}
+
 @Composable
 private fun NoteCard(
     record: NoteRecord,
     book: Book?,
+    checked: Boolean?,
+    onCheck: (Boolean) -> Unit,
     hasDraft: Boolean,
     onOpen: () -> Unit,
     onEdit: (() -> Unit)?,
@@ -387,7 +487,9 @@ private fun NoteCard(
         color = colors.surface,
         border = BorderStroke(1.dp, colors.outlineVariant),
     ) {
-        Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        // 多选时整张卡片只有一个勾选动作，避免与回跳或删除共用触控区域。
+        val selection = if (checked == null) Modifier else Modifier.toggleable(checked, role = Role.Checkbox, onValueChange = onCheck)
+        Column(selection.padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(
@@ -397,25 +499,30 @@ private fun NoteCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    val label = if (record.mark != null) "标注 · " else ""
-                    Text(label + timeLabel(note.createdAt), style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                    Text("${record.kind} · ${timeLabel(note.createdAt)}", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
                 }
-                if (onEdit != null) {
-                    IconButton(onClick = onEdit) {
-                        Icon(Icons.Outlined.Edit, contentDescription = "编辑摘记", modifier = Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+                if (checked != null) {
+                    Checkbox(checked = checked, onCheckedChange = null)
+                } else {
+                    if (onEdit != null) {
+                        IconButton(onClick = onEdit) {
+                            Icon(Icons.Outlined.Edit, contentDescription = "编辑摘记", modifier = Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+                        }
+                    }
+                    IconButton(onClick = onDelete) {
+                        Icon(Icons.Outlined.DeleteOutline, contentDescription = "删除${record.kind}", modifier = Modifier.size(20.dp), tint = colors.onSurfaceVariant)
                     }
                 }
-                IconButton(onClick = onDelete) {
-                    Icon(Icons.Outlined.DeleteOutline, contentDescription = "删除${record.kind}", modifier = Modifier.size(20.dp), tint = colors.onSurfaceVariant)
-                }
             }
+            val jump = if (checked != null) Modifier else Modifier.clickable(
+                enabled = chapter != null, onClickLabel = "回到原文", onClick = onOpen,
+            )
             Column(
-                Modifier.fillMaxWidth()
-                    .clickable(enabled = chapter != null, onClickLabel = "回到原文", onClick = onOpen)
-                    .padding(bottom = 6.dp),
+                Modifier.fillMaxWidth().then(jump).padding(bottom = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                NoteExcerpt(record.quote)
+                if (record.hasExcerpt) NoteExcerpt(record.quote)
+                else Text(record.quote, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                 if (note.body.isNotBlank()) Text(note.body, style = MaterialTheme.typography.bodyMedium)
                 if (hasDraft) StatusPill("有未保存的草稿", StatusTone.Warn)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -427,7 +534,7 @@ private fun NoteCard(
                         color = colors.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
                     )
-                    if (chapter != null) {
+                    if (checked == null && chapter != null) {
                         Text("回到原文", style = MaterialTheme.typography.labelMedium, color = colors.primary)
                         DesignIcon(R.drawable.ic_design_chevron_right, modifier = Modifier.size(16.dp), tint = colors.primary)
                     }

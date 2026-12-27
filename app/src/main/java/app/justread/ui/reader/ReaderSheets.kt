@@ -40,10 +40,8 @@ import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Timer
-import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -94,9 +92,14 @@ import app.justread.ui.screens.resolveNoteRecords
 import app.justread.ui.screens.unavailableLabel
 import app.justread.domain.LibraryFile
 import app.justread.domain.Note
+import app.justread.domain.QuickTool
+import app.justread.domain.quickToolList
 import app.justread.domain.ReaderSettings
 import app.justread.reader.Anchor
+import app.justread.reader.ChapterText
+import app.justread.reader.ReaderPosition
 import app.justread.reader.PageSlice
+import app.justread.reader.asNoteQuote
 import app.justread.reader.draftKeyFor
 import app.justread.reader.quoteAt
 import app.justread.source.SearchHit
@@ -121,7 +124,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
-/** What the note editor is writing: a new excerpt at a position, or an existing note. */
+/** 摘记与草稿按原文 UTF-16 偏移绑定，[quote] 保留读者看到的文字。 */
 data class NoteEditorTarget(
     val noteId: String?,
     val chapter: Int,
@@ -130,7 +133,7 @@ data class NoteEditorTarget(
     val quote: String,
 )
 
-/** 在纸色对应的主题内呈现当前弹层，将关闭、跳转和换源交给阅读会话。 */
+/** 在当前纸色下呈现阅读弹层。[onJump] 除带查询词的显示命中外，均接收原文锚点。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ReaderSheets(
@@ -144,10 +147,10 @@ internal fun ReaderSheets(
     settings: ReaderSettings,
     tones: ReaderTones,
     chapter: Int,
-    anchor: Anchor,
+    position: ReaderPosition,
     markTarget: MarkTarget?,
     onMarkJump: (MarkJump) -> Unit,
-    paragraphs: List<String>,
+    chapterText: ChapterText,
     pageSlices: List<PageSlice>,
     paged: Boolean,
     chapterTitle: String,
@@ -184,10 +187,10 @@ internal fun ReaderSheets(
             file = file,
             book = book,
             chapter = chapter,
-            anchor = anchor,
+            position = position,
             pageSlices = pageSlices,
             paged = paged,
-            paragraphs = paragraphs,
+            chapterText = chapterText,
             onMarkJump = onMarkJump,
             onJump = { note ->
                 val index = note.chapterId?.let { id -> book.chapters.indexOfFirst { it.id == id } } ?: note.chapterIndex
@@ -214,19 +217,21 @@ internal fun ReaderSheets(
         ReaderSheet.Source -> SourceSheet(
             model, file, archive, book, chapterTitle, sourceName, onSwitched, onOpenVariant, onManageSources, onClose,
         )
-        ReaderSheet.More -> MoreSheet(model, book, chapter, tones, autoSeconds, onAutoSeconds, onClose, onSheet, onFinish, onHideChrome)
+        ReaderSheet.More -> MoreSheet(model, book, chapter, tones, paged, settings.quickTools, autoSeconds, onAutoSeconds, onClose, onSheet, onFinish, onHideChrome)
         ReaderSheet.Assistant -> ReadingAssistant(
-            model, book, chapter, anchor.paragraph, anchor.offset,
+            model, book, chapter, position.source.paragraph, position.source.offset,
             onDismiss = onClose,
-            onOpenReference = { onJump(chapter, anchor, null) },
+            onOpenReference = { onJump(chapter, position.source, null) },
         )
-        ReaderSheet.Search -> SearchSheet(model, book, onPick = { match, query -> onJump(match.chapterIndex, Anchor(match.paragraphIndex, 0), query) }, onClose)
+        ReaderSheet.Search -> SearchSheet(model, book, onPick = { match, query ->
+            onJump(match.chapterIndex, Anchor(match.paragraphIndex, match.offset), query)
+        }, onClose)
         ReaderSheet.Mark -> if (markTarget != null) MarkDialog(model, markTarget, onClose)
         ReaderSheet.Speak -> {
             // 听书对话框通过 tones 接收显式颜色，默认控件则读取同一套弹层主题。
             val colors = MaterialTheme.colorScheme
             val dialogTones = tones.copy(panel = colors.surface, ink = colors.onSurface, muted = colors.onSurfaceVariant)
-            SpeakDialog(model, book, chapter, anchor, paragraphs, dialogTones, onClose) { selected ->
+            SpeakDialog(model, book, chapter, position.displayedIn(chapterText), chapterText.paragraphs, dialogTones, onClose) { selected ->
                 onJump(selected, Anchor(), null)
             }
         }
@@ -425,10 +430,10 @@ private fun NotesSheet(
     file: LibraryFile,
     book: Book,
     chapter: Int,
-    anchor: Anchor,
+    position: ReaderPosition,
     pageSlices: List<PageSlice>,
     paged: Boolean,
-    paragraphs: List<String>,
+    chapterText: ChapterText,
     onMarkJump: (MarkJump) -> Unit,
     onJump: (Note) -> Unit,
     onNew: (NoteEditorTarget) -> Unit,
@@ -444,19 +449,16 @@ private fun NotesSheet(
     val thoughts = notes.filterNot { it.isBookmark }
     val bookmarks = notes.filter { it.isBookmark }
     val marks = file.marks.filter { it.bookId == book.id }
+    val paragraphs = chapterText.paragraphs
+    val anchor = position.displayedIn(chapterText)
+    val source = chapterText.toSource(anchor)
     val currentBookmark = bookmarks.firstOrNull { note ->
         val chapterMeta = book.chapters.getOrNull(chapter)
         val sameChapter = note.chapterId?.let { it == chapterMeta?.id } ?: (note.chapterIndex == chapter)
         if (!sameChapter || (note.sourceId != null && note.sourceId != chapterMeta?.sourceOf(book))) return@firstOrNull false
-        if (!paged) {
-            note.paragraphIndex == anchor.paragraph && abs(note.characterOffset - anchor.offset) < 28
-        } else {
-            pageSlices.any { slice ->
-                slice.paragraphIndex == note.paragraphIndex && note.characterOffset >= slice.start &&
-                    (note.characterOffset < slice.end ||
-                        (note.characterOffset == slice.end && slice.end == paragraphs.getOrNull(slice.paragraphIndex)?.length))
-            }
-        }
+        val saved = Anchor(note.paragraphIndex, note.characterOffset)
+        if (paged) chapterText.onPage(saved, pageSlices)
+        else saved.paragraph == anchor.paragraph && abs(chapterText.toDisplay(saved).offset - anchor.offset) < 28
     }
     val exportScope = rememberCoroutineScope()
     val export = rememberLauncherForActivityResult(app.justread.ui.screens.CreateLocalDocument("text/markdown")) { uri ->
@@ -498,7 +500,7 @@ private fun NotesSheet(
                         } else if (paragraphs.isEmpty()) {
                             model.message = "正文载入后，就可以记住阅读位置。"
                         } else {
-                            model.bookmark(book.id, chapter, anchor.paragraph, quoteAt(paragraphs, anchor, 80), anchor.offset)
+                            model.bookmark(book.id, chapter, source.paragraph, quoteAt(paragraphs, anchor, 80).asNoteQuote(), source.offset)
                         }
                     },
                 horizontalArrangement = Arrangement.Center,
@@ -516,7 +518,7 @@ private fun NotesSheet(
                     .background(colors.primary)
                     .clickable {
                         if (paragraphs.isEmpty()) model.message = "正文载入后，才能写摘记。"
-                        else onNew(NoteEditorTarget(null, chapter, anchor.paragraph, anchor.offset, quoteAt(paragraphs, anchor, 160)))
+                        else onNew(NoteEditorTarget(null, chapter, source.paragraph, source.offset, quoteAt(paragraphs, anchor, 160).asNoteQuote()))
                     },
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
@@ -701,7 +703,7 @@ private fun NoteEditorSheet(
                     }
                     val saved = { dirty = false; onClose() }
                     if (target.noteId == null) {
-                        model.addThought(book.id, target.chapter, target.paragraph, target.quote, body, target.offset, key, saved)
+                        model.addThought(book.id, target.chapter, target.paragraph, target.quote.asNoteQuote(), body, target.offset, key, saved)
                     } else {
                         model.updateNote(target.noteId, body, saved)
                     }
@@ -995,6 +997,8 @@ private fun MoreSheet(
     book: Book,
     chapter: Int,
     tones: ReaderTones,
+    paged: Boolean,
+    quickTools: String,
     autoSeconds: Int,
     onAutoSeconds: (Int) -> Unit,
     onClose: () -> Unit,
@@ -1004,14 +1008,35 @@ private fun MoreSheet(
 ) {
     ReaderSheetFrame("阅读选项", onClose, scrollable = true) {
         SheetRow(Icons.Outlined.Search, "书内查找") { onClose(); onSheet(ReaderSheet.Search) }
+        val defaults = remember { app.justread.domain.DEFAULT_QUICK_TOOLS.quickToolList() }
+        for (tool in defaults) {
+            if (tool.code !in quickTools && (tool != QuickTool.SOURCE || book.remote || book.archiveKey != null)) {
+                SheetRow(tool.icon, tool.label) { onSheet(tool.sheet) }
+            }
+        }
         SheetRow(Icons.Outlined.AutoStories, "本地阅读助手") { onSheet(ReaderSheet.Assistant) }
-        SheetRow(Icons.Outlined.VolumeUp, "听书 · 朗读本章") { onClose(); onSheet(ReaderSheet.Speak) }
+        SheetRow(QuickTool.SPEAK.icon, "听书 · 朗读本章") { onClose(); onSheet(ReaderSheet.Speak) }
         SheetRow(Icons.Outlined.BorderColor, "标注这段") { onClose(); onSheet(ReaderSheet.Mark) }
         SheetRow(
             Icons.Outlined.Timer,
             "自动翻页",
-            trailing = if (autoSeconds == 0) "已关闭" else "$autoSeconds 秒",
-        ) { onAutoSeconds(when (autoSeconds) { 0 -> 5; 5 -> 10; 10 -> 20; else -> 0 }) }
+            enabled = paged || autoSeconds > 0,
+            trailing = when {
+                autoSeconds > 0 -> "$autoSeconds 秒"
+                !paged -> "仅分页可用"
+                else -> "已关闭"
+            },
+        ) { onAutoSeconds(if (!paged) 0 else when (autoSeconds) { 0 -> 5; 5 -> 10; 10 -> 20; else -> 0 }) }
+        if (paged && autoSeconds > 0) {
+            var draft by remember(autoSeconds) { androidx.compose.runtime.mutableFloatStateOf(autoSeconds.toFloat()) }
+            Text("每 ${draft.toInt()} 秒翻一页 · 打开菜单或离开应用时暂停", style = MaterialTheme.typography.bodySmall)
+            Slider(value = draft, onValueChange = { draft = it }, valueRange = 1f..120f, steps = 118,
+                onValueChangeFinished = { onAutoSeconds(draft.toInt().coerceIn(1, 120)) })
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = { onAutoSeconds(0) }) { Text("关闭自动翻页") }
+                TextButton(onClick = { onClose(); onHideChrome() }) { Text("回到正文") }
+            }
+        }
         // 底栏固定为上一章/下一章后，末章需要一个显式的读完入口。
         SheetRow(Icons.Outlined.Check, if (book.finished) "标记为未读完" else "标记读完了") {
             if (book.finished) { model.setFinished(book.id, false); onClose() } else onFinish()
@@ -1037,27 +1062,34 @@ private fun SearchSheet(model: LibraryViewModel, book: Book, onPick: (BookMatch,
     val colors = MaterialTheme.colorScheme
     var query by remember { mutableStateOf("") }
     var matches by remember { mutableStateOf<List<BookMatch>>(emptyList()) }
-    var searching by remember { mutableStateOf(false) }
+    var truncated by remember { mutableStateOf(false) }
+    var searchJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    val searching = searchJob != null
     var finished by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     fun search() {
         val needle = query.trim()
-        if (needle.isEmpty() || searching) return
-        searching = true
+        if (needle.isEmpty() || searchJob != null) return
         finished = false
         matches = emptyList()
-        scope.launch {
+        // 先登记再启动；点击回调在重组之前也能看见真实任务，取消后不允许迟到结果覆盖新查询。
+        val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
-                matches = model.searchInBook(book, needle)
+                val result = model.searchInBook(book, needle)
+                if (searchJob !== coroutineContext[kotlinx.coroutines.Job]) return@launch
+                matches = result.matches
+                truncated = result.truncated
                 finished = true
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 model.message = error.message ?: "书内查找没有完成。"
             } finally {
-                searching = false
+                if (searchJob === coroutineContext[kotlinx.coroutines.Job]) searchJob = null
             }
         }
+        searchJob = job
+        job.start()
     }
     ReaderSheetFrame("书内查找", onClose) {
         Text("只搜索已经在本机的章节，不会为了查找去下载。", color = colors.onSurfaceVariant, fontSize = 12.sp, lineHeight = 20.sp)
@@ -1075,13 +1107,16 @@ private fun SearchSheet(model: LibraryViewModel, book: Book, onPick: (BookMatch,
         )
         Spacer(Modifier.height(8.dp))
         Button(
-            onClick = { search() },
-            enabled = query.isNotBlank() && !searching,
+            onClick = { searchJob?.cancel() ?: search() },
+            enabled = query.isNotBlank(),
             modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
             shape = readerControlShape,
-        ) { Text(if (searching) "查找中…" else "查找") }
+        ) { Text(if (searching) "取消查找" else "查找") }
         Spacer(Modifier.height(12.dp))
-        if (finished && matches.isEmpty()) {
+        if (finished && truncated) {
+            Text("已达查找上限（100 处或约 419 万字符），仅显示已检索的部分。", color = colors.onSurfaceVariant, fontSize = 12.sp)
+        }
+        if (finished && matches.isEmpty() && !truncated) {
             Text("还没有命中。", color = colors.onSurfaceVariant, fontSize = 13.sp)
         } else if (matches.isNotEmpty()) {
             Text("找到 ${matches.size} 处", color = colors.onSurfaceVariant, fontSize = 12.sp)
@@ -1092,10 +1127,14 @@ private fun SearchSheet(model: LibraryViewModel, book: Book, onPick: (BookMatch,
                         Modifier
                             .fillMaxWidth()
                             .heightIn(min = 56.dp)
-                            .clickable { onPick(match, query.trim()) }
+                            .clickable {
+                                if (book.chapters.getOrNull(match.chapterIndex)?.id == match.chapterId) {
+                                    onPick(match, query.trim())
+                                } else model.message = "目录已变化，请重新查找。"
+                            }
                             .padding(vertical = 8.dp),
                     ) {
-                        Text(match.chapterTitle, color = colors.onSurfaceVariant, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("${index + 1} · ${match.chapterTitle} · 第 ${match.paragraphIndex + 1} 段", color = colors.onSurfaceVariant, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Spacer(Modifier.height(4.dp))
                         Text(match.snippet, fontSize = 14.sp, lineHeight = 23.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
                     }
@@ -1203,10 +1242,11 @@ private fun HelpDialog(onClose: () -> Unit) {
         textContentColor = colors.onSurfaceVariant,
         title = { Text("把注意力留给文字") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 listOf(
                     "轻点页面中间，同时呼出或收起上下工具。",
-                    "轻点左右两侧，或左右滑动翻页；也可以使用键盘方向键。",
+                    "默认轻点左右两侧或左右滑动翻页。进入「全部设置」可分配九宫格操作、启用音量键或手柄上下键翻页。",
+                    "自动翻页仅适用于分页阅读。打开工具或退到后台时会暂停。",
                     "长按选择文字，可以复制或写摘记。字号、边距和主题都在「排版」里。",
                     "阅读进度按整本目录与章内位置计算；刷新会重新载入当前章节，失败时正文和位置都会保留。",
                 ).forEach { line -> Text(line, fontSize = 14.sp, lineHeight = 26.sp) }

@@ -1,5 +1,7 @@
 package app.justread.ui.screens
 
+import android.content.ActivityNotFoundException
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -20,6 +22,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -49,6 +52,23 @@ internal fun ImportPage(model: LibraryViewModel, onBack: () -> Unit) {
     val batch = preview?.batch
     val previews = batch?.previews.orEmpty()
     var awaitingPick by rememberSaveable { mutableStateOf(false) }
+    // 目录授权只在本次选择中使用。退出扫描前不替换旧预览，也不将 URI 放进可恢复状态。
+    var directory by remember { mutableStateOf<Uri?>(null) }
+    val tree = directory
+    if (tree != null) {
+        BookDirectoryPage(
+            tree = tree,
+            enabled = !model.busy,
+            onCancel = { directory = null },
+            onPreview = { uris ->
+                if (directory == tree && uris.isNotEmpty() && !model.busy) {
+                    directory = null
+                    model.stageImport(uris)
+                }
+            },
+        )
+        return
+    }
     val leave = {
         model.leaveImport()
         onBack()
@@ -85,7 +105,9 @@ internal fun ImportPage(model: LibraryViewModel, onBack: () -> Unit) {
                 BusyBar(model.busy)
                 when {
                     state is BookImportState.Done -> ImportResult(state.added, leave, model::cancelImport)
-                    batch == null -> PickLocalBooks(!model.busy, browse)
+                    batch == null -> PickLocalBooks {
+                        BookPickActions("浏览文件", !model.busy, browse) { directory = it }
+                    }
                     else -> {
                         if (previews.isNotEmpty()) {
                             SectionLabel("导入预览")
@@ -104,7 +126,7 @@ internal fun ImportPage(model: LibraryViewModel, onBack: () -> Unit) {
                                 Notice(problem, icon = Icons.Outlined.ErrorOutline, tone = StatusTone.Bad)
                             }
                         }
-                        SecondaryButton("重新选择", browse, enabled = !model.busy)
+                        BookPickActions("重新选择", !model.busy, browse) { directory = it }
                     }
                 }
             }
@@ -113,7 +135,29 @@ internal fun ImportPage(model: LibraryViewModel, onBack: () -> Unit) {
 }
 
 @Composable
-private fun PickLocalBooks(enabled: Boolean, browse: () -> Unit) {
+private fun BookPickActions(fileLabel: String, enabled: Boolean, browse: () -> Unit, onDirectory: (Uri) -> Unit) {
+    var issue by remember { mutableStateOf<String?>(null) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+        if (tree != null) onDirectory(tree)
+    }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        SecondaryButton(fileLabel, browse, Modifier.weight(1f), enabled)
+        SecondaryButton("扫描目录", {
+            issue = null
+            try {
+                picker.launch(null)
+            } catch (_: ActivityNotFoundException) {
+                issue = "系统没有可用的目录选择器，请改用文件选择。"
+            } catch (_: SecurityException) {
+                issue = "系统未允许选择目录，请改用文件选择。"
+            }
+        }, Modifier.weight(1f), enabled)
+    }
+    issue?.let { Notice(it, icon = Icons.Outlined.ErrorOutline, tone = StatusTone.Bad) }
+}
+
+@Composable
+private fun PickLocalBooks(actions: @Composable () -> Unit) {
     GroupCard {
         Column(
             modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant)
@@ -129,7 +173,7 @@ private fun PickLocalBooks(enabled: Boolean, browse: () -> Unit) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
-            SecondaryButton("浏览文件", browse, enabled = enabled)
+            actions()
         }
     }
     Notice("TXT 不超过 2 MiB，EPUB 不超过 20 MiB，每批合计不超过 32 MiB。文件只在本机解析。")

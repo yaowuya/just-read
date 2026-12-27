@@ -23,7 +23,7 @@ class SourceChangeTest {
     private val from = source("one")
     private val old = Book("b", "《书 名》", "作者", sourceId = from.url, url = from.url + "/1", category = "古典",
         description = "原简介", coverUrl = from.url + "/cover", chapterIndex = 1, paragraphIndex = 1, characterOffset = 2,
-        groupIds = listOf("g"), pinned = true, lastOpenedAt = 42,
+        groupIds = listOf("g"), pinned = true, lastOpenedAt = 42, remark = "留到冬天再读",
         chapters = listOf(ChapterMeta("aa", "序"), ChapterMeta("bb", "第十回 春天", cached = true)))
     private fun candidate(source: BookSource, size: Int = 3) = Book("candidate", "书名", "作者 著", sourceId = source.url,
         url = source.url + "/books/1", sourceLabel = source.name, description = "新简介", category = "小说",
@@ -480,6 +480,7 @@ class SourceChangeTest {
             migrateReadingProgress = false, deleteCachedChapters = true))
         assertEquals(to.author, reset.books.single().author)
         assertEquals(to.description, reset.books.single().description)
+        assertEquals(old.remark, reset.books.single().remark)
         assertEquals(0, reset.books.single().chapterIndex)
         assertFalse(reset.books.single().chapters.any { it.cached })
     }

@@ -10,6 +10,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -63,6 +65,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -81,8 +84,10 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -124,9 +129,9 @@ import app.justread.ui.theme.SupportTextStyle
 import app.justread.ui.theme.designColors
 import app.justread.ui.theme.pageGutter
 import kotlinx.coroutines.launch
-import java.util.Locale
 
 private val shelfFilters = listOf("all" to "全部", "reading" to "在读", "unread" to "未读", "finished" to "读完")
+private val shelfColumnChoices = listOf(0, 2, 3, 4)
 private val shelfButtonText = ButtonTextStyle.copy(fontSize = 13.sp, lineHeight = 18.sp)
 private val shelfBatchButtonPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
 private val continueCardShape = RoundedCornerShape(ContinueCardRadius)
@@ -135,10 +140,13 @@ private val shelfIndicatorShape = RoundedCornerShape(3.dp)
 private val shelfCountShape = RoundedCornerShape(13.dp)
 private val shelfSheetShape = RoundedCornerShape(topStart = SheetRadius, topEnd = SheetRadius)
 private val shelfGridRowGap = 22.dp
+private val shelfCaptionStyle = RowTitleStyle.copy(fontSize = 14.sp, lineHeight = 21.sp)
+// 宽屏也尊重手动列数，限制单本封面的尺寸，避免两列时一行占满整屏。
+private val shelfGridBounds = Modifier.wrapContentWidth().widthIn(max = 220.dp)
 
 private enum class ShelfSheet { More, Sort }
 
-/** 呈现主界面提供的书库快照，通过 [LibraryViewModel] 执行书架操作，空库和筛选无结果分别提示。 */
+/** 呈现主界面提供的书库快照，区分空库与筛选无结果。批量操作只向 [LibraryViewModel] 传递当前可见的勾选。 */
 @Composable
 internal fun ShelfTab(
     file: LibraryFile,
@@ -163,23 +171,35 @@ internal fun ShelfTab(
     if (importingSources) SourceImportSheet(model) { importingSources = false }
     var groupsOpen by remember { mutableStateOf(false) }
     var groupId by rememberSaveable { mutableStateOf<String?>(null) }
-    var selected by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
-    var confirmRemove by remember { mutableStateOf(false) }
+    var smart by rememberSaveable { mutableStateOf(ShelfSmartFilter.All) }
+    val filter = file.shelfFilter
+    val filtered = filter != "all" || smart != ShelfSmartFilter.All
+    // 阅读状态异步落盘后再切换结果，避免带着旧范围的勾选继续批量操作。
+    var savedSelection by rememberSaveable(groupId, filter, smart) { mutableStateOf<List<String>>(emptyList()) }
     var changing by remember { mutableStateOf<List<String>?>(null) }
-    var moving by remember { mutableStateOf(false) }
     val changeSession = model.sourceChanges
     var pendingUndo by remember { mutableStateOf<List<String>>(emptyList()) }
     var actionsBookId by rememberSaveable { mutableStateOf<String?>(null) }
     val snack = remember { SnackbarHostState() }
     val shelfScope = rememberCoroutineScope()
     val books = remember(file.books) { file.books.filter { it.inShelf } }
-    val filter = file.shelfFilter
+    val columns = shelfColumnCount(file.shelfGrid, file.shelfColumns, wide)
+    val columnGap = if (narrow) 12.dp else 15.dp
     val activeGroup = remember(groupId, file.groups) { groupId?.let { id -> file.groups.firstOrNull { it.id == id } } }
     // 分组被删除后回到根书架，不留在已失效的组里。
     LaunchedEffect(activeGroup, groupId) { if (groupId != null && activeGroup == null) groupId = null }
-    val entries = remember(books, file.groups, filter, activeGroup?.id, managing) {
-        shelfEntries(books, file.groups, filter, activeGroup?.id, managing)
+    val entries = remember(books, file.groups, filter, activeGroup?.id, managing, file.shelfSort, smart) {
+        shelfEntries(books, file.groups, filter, activeGroup?.id, managing, file.shelfSort, smart)
     }
+    // 撤销分组也会改变可见书目。计数和操作立即使用交集，组合成功后再清掉隐藏的勾选。
+    val selected = remember(entries, savedSelection, managing) {
+        if (managing) visibleShelfSelection(entries, savedSelection) else emptyList()
+    }
+    if (selected != savedSelection) SideEffect { savedSelection = selected }
+    val selectedIds = remember(selected) { selected.toSet() }
+    val hasSelection = selected.isNotEmpty()
+    var confirmRemove by remember(hasSelection) { mutableStateOf(false) }
+    var moving by remember(hasSelection) { mutableStateOf(false) }
     val resume = remember(books) { resumeBook(books) }
     val gridState = rememberLazyGridState()
     // 根书架、分组和整理态共用同一个网格；切组时回到顶部，避免组头和返回按钮被旧偏移滚出屏幕。
@@ -193,7 +213,7 @@ internal fun ShelfTab(
             lastManaging = managing
         }
     }
-    val leaveManagement = { selected = emptyList(); setManaging(false) }
+    val leaveManagement = { savedSelection = emptyList(); setManaging(false) }
     BackHandler(managing, onBack = leaveManagement)
     BackHandler(activeGroup != null && !managing) { groupId = null }
     val removed = pendingUndo.takeIf { ids -> ids.isNotEmpty() && books.none { it.id in ids } }
@@ -214,13 +234,16 @@ internal fun ShelfTab(
     }
 
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        Box(Modifier.weight(1f).fillMaxWidth()) {
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            val cellWidth = (maxWidth - gutter * 2 - columnGap * (columns - 1)) / columns
+            // 标题旁放不下三个汉字和完整的触控区时，把操作入口移到书封角落。
+            val compact = cellWidth < MinTouchTarget + with(LocalDensity.current) { shelfCaptionStyle.fontSize.toDp() * 3 }
             LazyVerticalGrid(
-                columns = GridCells.Fixed(if (!file.shelfGrid) 1 else if (wide) 5 else 3),
+                columns = GridCells.Fixed(columns),
                 modifier = Modifier.fillMaxSize(),
                 state = gridState,
                 contentPadding = PaddingValues(start = gutter, end = gutter, top = 8.dp, bottom = bottom + 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(if (narrow) 12.dp else 15.dp),
+                horizontalArrangement = Arrangement.spacedBy(columnGap),
             ) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
                     Column {
@@ -235,7 +258,7 @@ internal fun ShelfTab(
                             ShelfGroupHeader(
                                 group = activeGroup,
                                 count = entries.size,
-                                onBack = { groupId = null; selected = emptyList() },
+                                onBack = { groupId = null; savedSelection = emptyList() },
                                 onManage = { groupsOpen = true },
                             )
                         } else {
@@ -256,16 +279,18 @@ internal fun ShelfTab(
                             ContinueCard(resume, narrow) { onContinue(resume) }
                         }
                         if (books.isNotEmpty()) {
-                            ShelfFilters(filter, managing, narrow, onFilter = { next ->
-                                // 批量操作不应作用于换筛选后已不可见的书。
-                                if (next != filter) {
-                                    selected = emptyList()
-                                    model.setShelfFilter(next)
-                                }
-                            }) {
+                            ShelfFilters(
+                                filter = filter, smart = smart, inGroup = activeGroup != null, managing = managing,
+                                onSmart = { smart = it },
+                                onFilter = { next ->
+                                    if (next != filter) {
+                                        savedSelection = emptyList()
+                                        model.setShelfFilter(next)
+                                    }
+                                },
+                            ) {
                                 if (managing) {
-                                    val ids = entries.map { it.key }
-                                    selected = if (ids.all { it in selected }) selected - ids.toSet() else (selected + ids).distinct()
+                                    savedSelection = if (entries.all { it.key in selectedIds }) emptyList() else entries.map { it.key }
                                 } else {
                                     sheet = ShelfSheet.Sort
                                 }
@@ -280,20 +305,26 @@ internal fun ShelfTab(
                         EmptyState(
                             R.drawable.ic_design_bookshelf,
                             when {
-                                activeGroup != null && filter != "all" -> "这个分组没有符合筛选的书"
+                                filtered && activeGroup != null -> "这个分组没有符合筛选的书"
+                                filtered -> "没有符合筛选的书"
                                 activeGroup != null -> "这个分组还没有书"
                                 else -> "这里还没有书"
                             },
                             when {
-                                activeGroup != null && filter != "all" -> "换个阅读状态，或查看全部。"
+                                filtered -> "试试其他阅读状态，或清除筛选。"
                                 activeGroup != null -> "在书架整理里把书移进这个分组。"
-                                else -> "试试其他阅读状态或分组。"
+                                else -> "导入本地书，或搜书加入书架。"
                             },
                         ) {
-                            PrimaryButton(if (activeGroup != null) "返回书架" else "查看全部", onClick = {
-                                selected = emptyList()
-                                groupId = null
-                                model.setShelfFilter("all")
+                            PrimaryButton(if (filtered) "清除筛选" else "返回书架", onClick = {
+                                savedSelection = emptyList()
+                                if (filtered) {
+                                    smart = ShelfSmartFilter.All
+                                    if (filter != "all") model.setShelfFilter("all")
+                                } else {
+                                    groupId = null
+                                    if (managing) leaveManagement()
+                                }
                             })
                         }
                     }
@@ -302,23 +333,24 @@ internal fun ShelfTab(
                     when (entry) {
                         is ShelfFolderEntry -> ShelfFolderItem(entry.group, entry.members, file.shelfGrid) {
                             groupId = entry.group.id
-                            selected = emptyList()
+                            savedSelection = emptyList()
                         }
                         is ShelfBookEntry -> {
                             val book = entry.book
-                            val checked = managing && book.id in selected
+                            val checked = managing && book.id in selectedIds
                             ShelfBookItem(
                                 book = book,
                                 grid = file.shelfGrid,
+                                compact = compact,
                                 managing = managing,
                                 checked = checked,
                                 onClick = {
-                                    if (managing) selected = if (checked) selected - book.id else selected + book.id
+                                    if (managing) savedSelection = if (checked) selected - book.id else selected + book.id
                                     else onContinue(book)
                                 },
                                 onLongClick = {
                                     setManaging(true)
-                                    selected = listOf(book.id)
+                                    savedSelection = listOf(book.id)
                                 },
                                 onMore = { actionsBookId = book.id },
                             )
@@ -343,15 +375,16 @@ internal fun ShelfTab(
             }
         }
         if (managing) {
-            val unpin = selected.isNotEmpty() && books.filter { it.id in selected }.all { it.pinned }
+            val unpin = hasSelection && entries.none { it.key in selectedIds && !it.pinned }
             ShelfBatchActions(
-                enabled = selected.isNotEmpty(),
+                enabled = hasSelection,
                 unpin = unpin,
                 onPin = {
                     model.setPinned(selected, !unpin)
                     leaveManagement()
                 },
-                onChangeSource = { changing = selected.toList() },
+                // 换源启动时只交付可见勾选，后续的后台任务沿用启动时的范围。
+                onChangeSource = { changing = selected },
                 onMove = { moving = true },
                 onFinish = {
                     model.finishBooks(selected)
@@ -386,9 +419,13 @@ internal fun ShelfTab(
         )
         ShelfSheet.Sort -> ShelfSortSheet(
             grid = file.shelfGrid,
+            columns = file.shelfColumns,
+            sort = file.shelfSort,
             wide = wide,
             onClose = { sheet = null },
             onGrid = { if (it != file.shelfGrid) model.setGrid(it) },
+            onColumns = { if (it != file.shelfColumns) model.setShelfColumns(it) },
+            onSort = { if (it != file.shelfSort) model.setShelfSort(it) },
         )
         null -> Unit
     }
@@ -456,7 +493,7 @@ internal fun ShelfTab(
     }
     if (moving) {
         ShelfMoveDialog(file.groups, selected.size, onClose = { moving = false }) { target ->
-            model.moveBooks(selected.toSet(), target)
+            model.moveBooks(selectedIds, target)
             moving = false
             leaveManagement()
         }
@@ -533,7 +570,7 @@ private fun ShelfFolderItem(group: ShelfGroup, members: List<Book>, grid: Boolea
     val colors = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(6.dp)
     Column(
-        Modifier.padding(bottom = shelfGridRowGap)
+        (if (grid) shelfGridBounds else Modifier).padding(bottom = shelfGridRowGap)
             .clickable(role = Role.Button, onClickLabel = "打开分组", onClick = onClick),
     ) {
         if (!grid) {
@@ -594,7 +631,7 @@ private fun ShelfFolderItem(group: ShelfGroup, members: List<Book>, grid: Boolea
             Spacer(Modifier.height(9.dp))
             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(
-                    group.name, style = RowTitleStyle.copy(fontSize = 14.sp, lineHeight = 21.sp), color = colors.onSurface,
+                    group.name, style = shelfCaptionStyle, color = colors.onSurface,
                     maxLines = 2, overflow = TextOverflow.Ellipsis,
                 )
                 Text("${members.size} 本", style = CaptionStyle.copy(lineHeight = 17.sp), color = colors.onSurfaceVariant)
@@ -688,8 +725,17 @@ private fun ContinueButton(label: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun ShelfFilters(filter: String, managing: Boolean, narrow: Boolean, onFilter: (String) -> Unit, onAction: () -> Unit) {
+private fun ShelfFilters(
+    filter: String,
+    smart: ShelfSmartFilter,
+    inGroup: Boolean,
+    managing: Boolean,
+    onSmart: (ShelfSmartFilter) -> Unit,
+    onFilter: (String) -> Unit,
+    onAction: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
+    val narrow = LocalNarrowLayout.current
     Row(Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 13.dp), verticalAlignment = Alignment.CenterVertically) {
         Row(
             Modifier.weight(1f).horizontalScroll(rememberScrollState()).selectableGroup(),
@@ -711,6 +757,7 @@ private fun ShelfFilters(filter: String, managing: Boolean, narrow: Boolean, onF
                 }
             }
         }
+        ShelfSmartFilterMenu(smart, inGroup, onSmart)
         Box(Modifier.offset(x = 8.dp)) {
             IconAction(
                 if (managing) R.drawable.ic_design_list else R.drawable.ic_design_sort,
@@ -721,12 +768,44 @@ private fun ShelfFilters(filter: String, managing: Boolean, narrow: Boolean, onF
     }
 }
 
+/** 激活时直接显示筛选条件，整理态也能改选或恢复不限。 */
+@Composable
+private fun ShelfSmartFilterMenu(current: ShelfSmartFilter, inGroup: Boolean, onSelect: (ShelfSmartFilter) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        if (current == ShelfSmartFilter.All) {
+            IconAction(R.drawable.ic_design_source_filter, "智能筛选", colors.onSurfaceVariant) { expanded = true }
+        } else {
+            TextActionButton(
+                current.label, { expanded = true },
+                Modifier.widthIn(min = MinTouchTarget).semantics { contentDescription = "智能筛选，当前${current.label}" },
+            )
+        }
+        DropdownMenu(expanded, { expanded = false }) {
+            Text("智能筛选", Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                style = CaptionStyle, color = colors.onSurfaceVariant)
+            ShelfSmartFilter.entries.forEach { option ->
+                if (inGroup && option == ShelfSmartFilter.Ungrouped) return@forEach
+                val active = option == current
+                DropdownMenuItem(
+                    text = { Text(option.label) },
+                    modifier = Modifier.semantics { selected = active },
+                    trailingIcon = { if (active) Icon(Icons.Filled.Check, null, tint = colors.primary) },
+                    onClick = { expanded = false; onSelect(option) },
+                )
+            }
+        }
+    }
+}
+
 private val finishedBadgeShape = RoundedCornerShape(topEnd = 6.dp, bottomStart = 6.dp)
 
 @Composable
 private fun ShelfBookItem(
     book: Book,
     grid: Boolean,
+    compact: Boolean,
     managing: Boolean,
     checked: Boolean,
     onClick: () -> Unit,
@@ -740,12 +819,17 @@ private fun ShelfBookItem(
         else -> Modifier.clickable(role = Role.Button, onClick = onClick)
     }
     if (grid) {
-        Column(Modifier.padding(bottom = shelfGridRowGap).then(interaction)) {
-            ShelfBookCover(book, grid = true, managing = managing, checked = checked)
-            Spacer(Modifier.height(if (managing) 9.dp else 2.dp))
+        Column(shelfGridBounds.padding(bottom = shelfGridRowGap).then(interaction)) {
+            Box {
+                ShelfBookCover(book, grid = true, managing = managing, checked = checked)
+                if (compact && !managing) {
+                    ShelfBookMore(book, onMore, Modifier.align(Alignment.BottomEnd), onCover = true)
+                }
+            }
+            Spacer(Modifier.height(if (managing || compact) 9.dp else 2.dp))
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 ShelfBookCaption(book, gap = 5.dp, modifier = Modifier.weight(1f))
-                if (!managing) ShelfBookMore(book, onMore)
+                if (!managing && !compact) ShelfBookMore(book, onMore)
             }
         }
     } else {
@@ -766,16 +850,15 @@ private fun ShelfBookItem(
 
 /** 单书 44dp 入口：只打开书籍操作弹层，不触发起书。 */
 @Composable
-private fun ShelfBookMore(book: Book, onClick: () -> Unit) {
+private fun ShelfBookMore(book: Book, onClick: () -> Unit, modifier: Modifier = Modifier, onCover: Boolean = false) {
+    val colors = MaterialTheme.colorScheme
+    val icon = if (onCover) Modifier.background(colors.surface, CircleShape).padding(4.dp) else Modifier
     Box(
-        Modifier.size(MinTouchTarget).clickable(role = Role.Button, onClick = onClick)
+        modifier.size(MinTouchTarget).clickable(role = Role.Button, onClick = onClick)
             .semantics { contentDescription = "${book.title}的更多操作" },
         contentAlignment = Alignment.Center,
     ) {
-        DesignIcon(
-            R.drawable.ic_design_more, Modifier.size(20.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        DesignIcon(R.drawable.ic_design_more, icon.size(20.dp), tint = colors.onSurfaceVariant)
     }
 }
 
@@ -843,7 +926,7 @@ private fun ShelfBookCaption(book: Book, gap: Dp, modifier: Modifier = Modifier,
         append(book.title)
     }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(gap)) {
-        Text(caption, style = RowTitleStyle.copy(fontSize = 14.sp, lineHeight = 21.sp), color = colors.onSurface,
+        Text(caption, style = shelfCaptionStyle, color = colors.onSurface,
             maxLines = if (showAuthor) 1 else 2, overflow = TextOverflow.Ellipsis)
         if (showAuthor && book.author.isNotBlank()) {
             Text(book.author, style = CaptionStyle, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -891,7 +974,7 @@ private fun ShelfBatchActions(
 ) {
     val colors = MaterialTheme.colorScheme
     val horizontal = if (LocalNarrowLayout.current) 15.dp else 19.dp
-    var more by remember { mutableStateOf(false) }
+    var more by remember(enabled) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().background(colors.surface)) {
         HorizontalDivider(color = colors.outlineVariant)
         Row(
@@ -934,7 +1017,7 @@ private fun ShelfMoreSheet(
                 enabled = canManage, iconTint = colors.onSurface, inGroupCard = false,
             )
             HorizontalDivider(color = colors.outlineVariant)
-            DesignRow(R.drawable.ic_design_sort, "书架布局", "网格或列表", onSort)
+            DesignRow(R.drawable.ic_design_sort, "书架布局", "网格、列表与排序方式", onSort)
             HorizontalDivider(color = colors.outlineVariant)
             DesignRow(R.drawable.ic_design_upload, "导入本地书", "TXT / EPUB", onImport)
             HorizontalDivider(color = colors.outlineVariant)
@@ -948,16 +1031,29 @@ private fun ShelfMoreSheet(
 @Composable
 private fun ShelfSortSheet(
     grid: Boolean,
+    columns: Int,
+    sort: String,
     wide: Boolean,
     onClose: () -> Unit,
     onGrid: (Boolean) -> Unit,
+    onColumns: (Int) -> Unit,
+    onSort: (String) -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
-    val gridLabel = if (wide) "五列书封" else "三列书封"
+    val gridLabel = "网格 · ${shelfColumnCount(true, columns, wide)} 列"
+    val order = ShelfSort.fromKey(sort)
     ShelfOptionsSheet("书架布局", onClose) {
-        SectionLabel("书架布局")
+        SectionLabel("显示方式")
         SegmentedChoice(listOf(true, false), grid, { if (it) gridLabel else "列表" }, onGrid, Modifier.fillMaxWidth())
-        Text("按最近阅读排列，置顶的书排在前面。", style = CaptionStyle, color = colors.onSurfaceVariant)
+        if (grid) {
+            SectionLabel("书封列数")
+            SegmentedChoice(
+                shelfColumnChoices, columns.takeIf { it in shelfColumnChoices } ?: 0,
+                { if (it == 0) "自动" else "$it 列" }, onColumns, Modifier.fillMaxWidth(),
+            )
+        }
+        SectionLabel("排序方式")
+        SegmentedChoice(ShelfSort.entries, order, { it.label }, { onSort(it.key) }, Modifier.fillMaxWidth())
+        Text("置顶优先，${order.summary}", style = CaptionStyle, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

@@ -3,7 +3,7 @@ package app.justread.ui.screens
 import app.justread.domain.Book
 import app.justread.domain.LibraryFile
 import app.justread.domain.ReaderMark
-import app.justread.domain.markDisplay
+import app.justread.domain.readerParagraph
 import app.justread.domain.matches
 import app.justread.ui.LibraryViewModel
 import kotlinx.coroutines.CancellationException
@@ -30,8 +30,10 @@ internal suspend fun verifiedMarkJump(
     val owner = current.books.singleOrNull { it.id == book.id } ?: return null
     if (owner.sourceId != book.sourceId || owner.url != book.url || owner.archiveKey != book.archiveKey || owner.metadataOnly ||
         owner.chapters.getOrNull(index) != chapter || current.marks.singleOrNull { it.id == mark.id } != mark) return null
-    val offset = mark.offset(raw, current.markDisplay(owner, raw)) ?: return null
-    return MarkJump(owner, index, mark.paragraphIndex, offset, body)
+    val line = current.readerParagraph(owner, raw)
+    val offset = mark.offset(raw, line.text) ?: return null
+    // 两个入口都把跳转交还原文坐标；只有显示位置可参与选区核验。
+    return MarkJump(owner, index, mark.paragraphIndex, line.sourceOffset(offset), body)
 }
 
 internal suspend fun LibraryViewModel.openMark(mark: ReaderMark, onJump: (MarkJump) -> Unit) {

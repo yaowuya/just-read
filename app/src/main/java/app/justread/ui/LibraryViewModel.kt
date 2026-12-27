@@ -34,6 +34,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -85,6 +87,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     private val prefetchFailures = PrefetchFailures()
     private val shelfCoverRequests = Semaphore(3)
     private val positions = Channel<PositionUpdate>(Channel.UNLIMITED)
+    private val mediaPositions = Channel<Pair<String, Int>>(Channel.UNLIMITED)
     var searchPending by mutableStateOf(false)
         private set
     var searchProgress by mutableStateOf<SearchProgress?>(null)
@@ -98,8 +101,24 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     var searchPaused by mutableStateOf(false)
         private set
 
+    /** 进度从播放器和阅读器退出时也可能送达，保持写入顺序，避免旧页覆盖新页。 */
+    internal fun saveMediaPosition(key: String, position: Int) {
+        mediaPositions.trySend(key to position)
+    }
+
     init {
         retryLibrary()
+        viewModelScope.launch {
+            for ((key, position) in mediaPositions) {
+                try {
+                    repository.saveMediaPosition(key, position)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    message = "媒体进度未能保存。"
+                }
+            }
+        }
         viewModelScope.launch {
             for (position in positions) {
                 try {
@@ -167,7 +186,9 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
 
     var debugText by mutableStateOf<String?>(null)
     var debugLog by mutableStateOf<List<String>>(emptyList())
-    var exploreHits by mutableStateOf<List<app.justread.source.SearchHit>>(emptyList())
+    private var explorePage by mutableStateOf(ExplorePage())
+    val exploreHits get() = explorePage.hits
+    internal val explorePageNumber get() = explorePage.number
 
     fun saveSubscription(name: String, url: String, type: Int) = work {
         repository.saveSubscription(name, url, type)
@@ -239,40 +260,71 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         message = "书源已更新。"
     }
 
-    private data class ExploreRequest(val source: String, val template: String, val page: Int = 1)
+    private data class ExploreRequest(val source: BookSource, val template: String, val page: Int = 1)
     private var currentExplore by mutableStateOf<ExploreRequest?>(null)
     private var exploreJob: Job? = null
-    val exploreHasNext get() = currentExplore?.template?.contains("{{page}}") == true
 
-    fun openExplore(sourceUrl: String, pageUrl: String) {
+    init {
+        viewModelScope.launch {
+            library.collect { snapshot ->
+                val request = currentExplore ?: return@collect
+                if (!request.source.canReuseExplore(snapshot.file.sources)) closeExplore()
+            }
+        }
+    }
+
+    internal val hasExploreSession get() = currentExplore != null
+    internal val explorePaged get() = currentExplore?.template?.contains("{{page}}") == true
+    val exploreHasNext get() = explorePaged && explorePage.more && explorePage.number < 9999
+
+    /** 首次结果为空也保留操作栏，便于刷新或跳过空的第一页。 */
+    fun openExplore(source: BookSource, pageUrl: String) {
         closeExplore()
-        requestExplore(ExploreRequest(sourceUrl, pageUrl))
+        if (!source.canReuseExplore(library.value.file.sources)) return
+        val request = ExploreRequest(source, pageUrl)
+        currentExplore = request
+        requestExplore(request)
     }
 
     fun nextExplore() {
         val request = currentExplore ?: return
-        if (exploreHasNext) requestExplore(request.copy(page = request.page + 1))
+        if (exploreHasNext) requestExplore(request.copy(page = request.page + 1), append = true)
+    }
+
+    /** 主动刷新或跳页不混入已追加的旧结果，不对固定地址开放页码输入。 */
+    internal fun goToExplorePage(page: Int) {
+        val request = currentExplore ?: return
+        if (page !in 1..9999 || (!explorePaged && page != 1)) return
+        requestExplore(request.copy(page = page))
     }
 
     fun closeExplore() {
         exploreJob?.cancel()
-        exploreHits = emptyList()
+        explorePage = ExplorePage()
         currentExplore = null
     }
 
-    private fun requestExplore(request: ExploreRequest) {
+    private fun requestExplore(request: ExploreRequest, append: Boolean = false) {
         exploreJob?.cancel()
+        if (!request.source.canReuseExplore(library.value.file.sources)) {
+            closeExplore()
+            return
+        }
         exploreJob = launchWork {
             val target = request.template.replace("{{page}}", request.page.toString())
             val result = repository.explore(request.source, target)
-            val combined = (exploreHits + result).distinctBy { it.sourceUrl to it.bookUrl }
-            if (combined.size == exploreHits.size) {
-                message = if (request.page == 1) "这个分类没有解析出书目。" else "没有更多结果。"
-                currentExplore = null
-            } else {
-                currentExplore = request
-                exploreHits = combined
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            if (!request.source.canReuseExplore(library.value.file.sources)) {
+                closeExplore()
+                return@launchWork
             }
+            val updated = explorePage.receive(request.page, result, append)
+            when {
+                append && !updated.more -> message = "没有更多结果。"
+                result.isEmpty() -> message = "这一页没有解析出书目。"
+                else -> currentExplore = request
+            }
+            explorePage = updated
         }
     }
 
@@ -607,12 +659,23 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deleteNote(id: String) = work { repository.deleteNote(id) }
     fun restoreNotes(items: List<app.justread.domain.Note>) = work { repository.restoreNotes(items) }
-    fun deleteHistory(ids: Set<String>) = work { repository.deleteHistory(ids) }
+    // 确保用户在阅读后立即清空时，先前排队的末次结算不能重新生成今天的足迹。
+    private val historyWrites = Mutex()
+    fun deleteHistory(ids: Set<String>) = work { historyWrites.withLock { repository.deleteHistory(ids) } }
     suspend fun loadFeedUrl(source: app.justread.domain.RssSource, url: String) = repository.loadRss(source, url)
 
     fun updateSettings(settings: ReaderSettings) = work { repository.updateSettings(settings) }
 
     fun setGrid(grid: Boolean) = work { repository.setShelfGrid(grid) }
+
+    /** 保留布局模式，只修改网格密度。 */
+    fun setShelfColumns(count: Int) = work { repository.setShelfColumns(count) }
+
+    /** 只有备注已写入书库时才关闭编辑器。 */
+    fun saveBookRemark(id: String, remark: String, onSaved: () -> Unit) = work {
+        repository.saveBookRemark(id, remark)
+        onSaved()
+    }
     /** 在跟随系统、白天、夜晚之间切换外观，不改写手选纸色。 */
     fun setAppearance(mode: String) = work { repository.setAppearance(mode) }
     fun setShelfFilter(filter: String) = work { repository.setShelfFilter(filter) }
@@ -824,30 +887,39 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         message = "封面已刷新。"
     }
 
-    fun record(book: Book, chapter: Int, type: String) {
-        viewModelScope.launch { runCatching { repository.record(book, chapter, type) } }
+    /** 足迹写入失败不能阻断已载入的正文；时长只可绑定成功写入的记录。 */
+    internal fun record(book: Book, chapter: Int, type: String): Deferred<String?> = viewModelScope.async {
+        try {
+            repository.record(book, chapter, type)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            message = "本次阅读记录未能保存。"
+            null
+        }
     }
 
-    suspend fun searchInBook(book: Book, query: String): List<BookMatch> {
-        val needle = query.trim()
-        if (needle.isEmpty()) return emptyList()
-        val matches = mutableListOf<BookMatch>()
-        var scanned = 0
-        for ((index, chapter) in book.chapters.withIndex()) {
-            if (!chapter.cached) continue
-            val body = repository.paragraphs(book.id, chapter.id)
-            scanned += body.sumOf { it.length }
-            if (scanned > 4 * 1024 * 1024) break
-            body.forEachIndexed { paragraph, text ->
-                val at = text.indexOf(needle)
-                if (at >= 0 && matches.size < 100) {
-                    val start = (at - 12).coerceAtLeast(0)
-                    val end = (at + needle.length + 18).coerceAtMost(text.length)
-                    matches += BookMatch(index, paragraph, chapter.title, text.substring(start, end))
+    /** 离开阅读页后仍可完成最后一个时段的保存，不能阻塞页面退出。 */
+    internal fun addReadingTime(visit: Deferred<String?>, elapsed: Long) {
+        if (elapsed <= 0) return
+        val endAt = System.currentTimeMillis()
+        viewModelScope.launch {
+            try {
+                historyWrites.withLock {
+                    val id = visit.await() ?: return@withLock
+                    repository.addReadingTime(id, endAt, elapsed)
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                message = "本次阅读时长未能保存。"
             }
         }
-        return matches
+    }
+
+    /** 以打开查询时的净化设置搜索，仅访问已缓存正文，结果内含显示文本偏移。 */
+    internal suspend fun searchInBook(book: Book, query: String): BookSearchResult = withContext(Dispatchers.Default) {
+        searchSavedText(library.value.file, book, query) { repository.paragraphs(book.id, it) }
     }
 
     fun exportBackup(password: CharArray?): ByteArray = repository.exportBackup(password)
@@ -936,4 +1008,6 @@ data class BookMatch(
     val paragraphIndex: Int,
     val chapterTitle: String,
     val snippet: String,
+    val offset: Int,
+    val chapterId: String,
 )

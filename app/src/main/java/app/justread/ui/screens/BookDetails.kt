@@ -38,7 +38,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.justread.R
@@ -56,7 +55,7 @@ import app.justread.ui.reader.BookDirectory
 import app.justread.ui.shelfStatus
 import app.justread.ui.theme.bodyGutter
 
-/** 展示书库中已有版本的封面、目录和正文缓存。移出书架后仍可从阅读记录打开并恢复。 */
+/** 展示已入库的版本和整书备注，完整本地书可导出 TXT。移出书架后仍可从阅读记录打开并恢复。 */
 @Composable
 fun BookDetails(
     model: LibraryViewModel,
@@ -98,6 +97,24 @@ fun BookDetails(
                     if (book.remote || book.metadataOnly || book.archiveKey != null) {
                         DropdownMenuItem(text = { Text("换源") }, onClick = { section = "sources"; menu = false })
                     }
+                    if (remember(book) { book.canExportLocalText() }) {
+                        DropdownMenuItem(text = { Text("导出 TXT") }, enabled = !model.busy, onClick = {
+                            menu = false
+                            section = "exportTxt"
+                        })
+                    }
+                    DropdownMenuItem(text = { Text("分享书名与作者") }, onClick = {
+                        menu = false
+                        val share = Intent(Intent.ACTION_SEND).setType("text/plain")
+                            .putExtra(Intent.EXTRA_TEXT, book.sharedTitleAndAuthor())
+                        try {
+                            context.startActivity(Intent.createChooser(share, "分享书名与作者"))
+                        } catch (_: ActivityNotFoundException) {
+                            model.message = "设备上没有可分享文字的应用。"
+                        } catch (_: SecurityException) {
+                            model.message = "系统未允许分享。"
+                        }
+                    })
                     DropdownMenuItem(text = { Text("来源信息") }, onClick = { section = "provenance"; menu = false })
                 }
             }
@@ -164,6 +181,8 @@ fun BookDetails(
             item {
                 DesignRow(R.drawable.ic_design_list, "目录", book.latestChapter.ifBlank { book.chapters.firstOrNull()?.title.orEmpty() }) { section = "toc" }
                 HorizontalDivider(color = colors.outlineVariant)
+                DesignRow(R.drawable.ic_design_notes, "整书备注", book.remark.ifBlank { "添加备注" }) { section = "remark" }
+                HorizontalDivider(color = colors.outlineVariant)
                 if (book.remote || book.metadataOnly || book.archiveKey != null) {
                     DesignRow(R.drawable.ic_design_source, "当前书源", book.sourceLabel) { section = "sources" }
                 } else DesignRow(R.drawable.ic_design_file, "本地书籍", book.sourceLabel) { section = "provenance" }
@@ -200,6 +219,8 @@ fun BookDetails(
             )
         }
         when (section) {
+            "remark" -> BookRemarkDialog(book, model) { section = null }
+            "exportTxt" -> BookTextExportDialog(book, model) { section = null }
             "cache" -> app.justread.ui.reader.CacheRangeDialog(model, book, book.chapterIndex, app.justread.ui.reader.readerTones(file.settings.theme)) { section = null }
             "cleanup" -> app.justread.ui.reader.CacheCleanupDialog(model, book, book.chapterIndex, app.justread.ui.reader.readerTones(file.settings.theme)) { section = null }
             "toc" -> BookDirectory(

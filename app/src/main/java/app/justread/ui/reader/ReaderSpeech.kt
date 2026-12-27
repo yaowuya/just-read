@@ -31,9 +31,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -47,18 +46,22 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.justread.domain.Book
+import app.justread.domain.markDisplay
 import app.justread.reader.Anchor
 import app.justread.reader.SpeechCursor
+import app.justread.reader.SpeechQueue
 import app.justread.reader.sameChapter
-import app.justread.text.TextRules
 import app.justread.ui.LibraryViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
+/** 从当前阅读锚点开始离线听书。只有退出前手动选定的有效章节会交给正文跳转。 */
 @Composable
 internal fun SpeakDialog(
     model: LibraryViewModel, book: Book, chapter: Int, anchor: Anchor, paragraphs: List<String>,
@@ -69,12 +72,14 @@ internal fun SpeakDialog(
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
-    var index by remember { mutableIntStateOf(chapter) }
-    var destination by remember { mutableStateOf<Int?>(null) }
+    var queue by remember { mutableStateOf(SpeechQueue(chapter)) }
+    val index = queue.index
     var directory by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
+    var autoLoading by remember { mutableStateOf(false) }
+    var resumeNext by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
-    val stale = !entry.sameChapter(book, index)
+    val stale = !entry.sameChapter(book, index) || entry.canListen(index) != book.canListen(index)
     DisposableEffect(player) {
         player.connect(context)
         onDispose { player.close() }
@@ -86,52 +91,80 @@ internal fun SpeakDialog(
     }
     LaunchedEffect(stale) { if (stale) player.pause() }
 
-    fun bound(target: Int) = entry.sameChapter(model.library.value.file.books.find { it.id == entry.id }, target)
+    fun currentBook() = model.library.value.file.books.find { it.id == entry.id }
+    fun bound(target: Int): Boolean {
+        val current = currentBook() ?: return false
+        return entry.sameChapter(current, target) && current.canListen(target)
+    }
     fun close() {
         player.close()
-        // Never send a timing estimate, pause, or seek back to the reading page.
-        val selected = destination
+        val selected = queue.destination
         if (selected != null && bound(selected)) onChapter(selected) else onClose()
     }
-    fun select(target: Int, fromDirectory: Boolean = false) {
-        directory = false
-        if (loading || stale) return
+    fun switchTo(target: SpeechQueue, automatic: Boolean) {
+        if (loading || stale || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
         message = ""
         loading = true
-        scope.launch {
+        autoLoading = automatic
+        // 同一主线程事件内登记切章，避免先暂停或定时到点、后启动加载的竞态。
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 player.changeChapter {
-                    check(bound(target)) { "目录已变更，请返回正文。" }
-                    val raw = model.ensureChapter(entry.id, target)
-                    val file = model.library.value.file
-                    val script = withContext(Dispatchers.Default) {
-                        val display = if (!file.settings.cleanText) raw else raw.map {
-                            TextRules.apply(it.trim(), file.textRules, entry, title = false, clean = true)
-                        }
-                        SpeechCursor(display)
+                    check(bound(target.index)) { "目录已变更，请返回正文。" }
+                    val script = model.speechCursor(entry, target.index, automatic)
+                    if (automatic) {
+                        check(queue.nextCached(entry, currentBook()) == target) { "后续章节已变更，已停止连读。" }
+                    } else {
+                        check(bound(target.index)) { "目录已变更，请返回正文。" }
                     }
-                    check(bound(target)) { "目录已变更，请返回正文。" }
-                    check(script.text.isNotBlank()) { "本章暂无可朗读正文。" }
                     script
                 }
-                index = target
-                destination = target.takeIf { fromDirectory || it != chapter }
+                queue = target
+                resumeNext = false
+                if (automatic) player.play()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 message = error.message ?: "加载章节失败，请重试。"
             } finally {
                 loading = false
+                autoLoading = false
             }
         }
     }
+    fun select(target: Int, fromDirectory: Boolean = false) {
+        if (loading || stale) return
+        directory = false
+        switchTo(queue.select(target, fromDirectory), automatic = false)
+    }
     val cursor = player.cursor
-    val position by cursor.positions.collectAsState()
+    // 所有定位动作都属于渲染它们时的游标。切章后到达的按钮和拖动回调不操作新正文。
+    fun control(action: () -> Unit) {
+        if (!loading && !stale && cursor === player.cursor && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) action()
+    }
+    val position by cursor.positions.collectAsStateWithLifecycle()
     var drag by remember(cursor) { mutableStateOf<Float?>(null) }
+    SideEffect {
+        player.onChapterFinished = finished@{
+            val after = queue.completed() ?: return@finished
+            queue = after
+            if (drag != null || directory) return@finished
+            val target = after.nextCached(entry, currentBook())
+            if (target == null) message = "后续没有可连续朗读的本地章节。"
+            else {
+                // 睡眠定时或手动暂停可能发生在载入期间，只有成功换章才能清除续读意图。
+                resumeNext = true
+                switchTo(target, automatic = true)
+            }
+        }
+    }
     val at = drag?.roundToInt() ?: position
     val length = cursor.text.length
     val navigate = !stale && !loading
+    val playing = player.active || autoLoading
     val enabled = navigate && player.voice != null && remember(cursor) { cursor.text.isNotBlank() }
+    val previousParagraph = if (enabled) cursor.adjacentParagraph(forward = false) else null
+    val nextParagraph = if (enabled) cursor.adjacentParagraph(forward = true) else null
     val previous = remember(index) { (index - 1 downTo 0).firstOrNull { entry.canListen(it) } }
     val next = remember(index) { (index + 1 until entry.chapters.size).firstOrNull { entry.canListen(it) } }
     fun clock(offset: Int): String {
@@ -154,23 +187,34 @@ internal fun SpeakDialog(
                 Slider(
                     value = drag ?: position.toFloat(), valueRange = 0f..length.coerceAtLeast(1).toFloat(), enabled = enabled,
                     onValueChange = { drag = it },
-                    onValueChangeFinished = { drag?.let { player.seek(it.roundToInt()) }; drag = null },
+                    onValueChangeFinished = { control { drag?.let { player.seek(it.roundToInt()) } }; drag = null },
                 )
                 Text("约 ${clock(at)} / ${clock(length)} · $at / $length 字", fontSize = 12.sp)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     IconButton(enabled = navigate && previous != null, onClick = { previous?.let { select(it) } }) {
                         Icon(Icons.Outlined.SkipPrevious, "上一章")
                     }
-                    IconButton(enabled = enabled && at > 0, onClick = { player.seek(cursor.skip(-15, player.rate)) }) {
+                    IconButton(enabled = enabled && at > 0, onClick = { control { player.seek(cursor.skip(-15, player.rate)) } }) {
                         Text("−15s", Modifier.semantics { contentDescription = "后退 15 秒（估算）" })
                     }
-                    FilledIconButton(enabled = enabled, onClick = {
+                    FilledIconButton(enabled = enabled || autoLoading, onClick = {
                         message = ""
-                        if (player.active) player.pause() else player.play()
+                        // 加载后续章时同样允许暂停，撤销尚未返回的自动播放。
+                        if (playing) {
+                            player.pause()
+                            autoLoading = false
+                        } else control {
+                            val target = queue.startingBody(entry, currentBook(), resumeNext && cursor.position >= cursor.text.length)
+                            when {
+                                target == null -> message = "没有可连续朗读的本地正文。"
+                                target.index != index -> switchTo(target, automatic = true)
+                                else -> player.play()
+                            }
+                        }
                     }) {
-                        if (player.active) Icon(Icons.Outlined.Pause, "暂停朗读") else Icon(Icons.Outlined.PlayArrow, "开始朗读")
+                        if (playing) Icon(Icons.Outlined.Pause, "暂停朗读") else Icon(Icons.Outlined.PlayArrow, "开始朗读")
                     }
-                    IconButton(enabled = enabled && at < length, onClick = { player.seek(cursor.skip(15, player.rate)) }) {
+                    IconButton(enabled = enabled && at < length, onClick = { control { player.seek(cursor.skip(15, player.rate)) } }) {
                         Text("+15s", Modifier.semantics { contentDescription = "前进 15 秒（估算）" })
                     }
                     IconButton(enabled = navigate && next != null, onClick = { next?.let { select(it) } }) {
@@ -178,19 +222,33 @@ internal fun SpeakDialog(
                     }
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    TextButton(enabled = previousParagraph != null, onClick = { previousParagraph?.let { control { player.seek(it) } } }) {
+                        Text("上一段")
+                    }
+                    TextButton(enabled = navigate, onClick = { control { directory = true } }) { Text("目录", color = tones.ink) }
+                    TextButton(enabled = nextParagraph != null, onClick = { nextParagraph?.let { control { player.seek(it) } } }) {
+                        Text("下一段")
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     SpeechOption(enabled, tones, "${player.rate}×", listOf(.75f, 1f, 1.25f, 1.5f, 2f), { "$it × 语速" }) {
-                        player.seek(cursor.position, rate = it)
+                        control { player.seek(cursor.position, rate = it) }
                     }
                     SpeechOption(enabled, tones, if (player.minutes == 0) "定时关闭" else "${player.minutes} 分钟",
                         listOf(0, 15, 30, 45, 60), { if (it == 0) "不开启" else "$it 分钟" }, player::timer)
-                    TextButton(enabled = navigate, onClick = { directory = true }) { Text("目录", color = tones.ink) }
+                }
+                SpeechOption(enabled, tones, "范围 · ${speechRangeLabel(queue.remaining)}",
+                    listOf(1, 2, 3, 5, null), ::speechRangeLabel) { count ->
+                    queue = queue.copy(remaining = count)
+                    message = ""
                 }
                 if (player.voices.isNotEmpty()) {
                     SpeechOption(enabled, tones, "离线声音 · ${player.voice?.name}", player.voices, { it.name }) {
-                        player.seek(cursor.position, voice = it)
+                        control { player.seek(cursor.position, voice = it) }
                     }
                 }
-                Text("时间按字数和语速估算。退出后停止，只有切换章节会改变阅读位置。", fontSize = 12.sp, lineHeight = 19.sp)
+                Text("连读仅限本地已有正文，章数含本章。时间为估算值，退出即停，只有手动选章会改变阅读位置。",
+                    fontSize = 12.sp, lineHeight = 19.sp)
             }
         },
         confirmButton = { TextButton(onClick = ::close) { Text("回到正文", color = tones.ink) } },
@@ -201,7 +259,7 @@ internal fun SpeakDialog(
         text = {
             LazyColumn(Modifier.heightIn(max = 420.dp), state = rememberLazyListState(index)) {
                 items(entry.chapters.size) { i ->
-                    val available = entry.canListen(i)
+                    val available = navigate && entry.canListen(i)
                     Text(
                         (if (i == index) "当前 · " else "") + entry.chapters[i].catalogLabel,
                         modifier = Modifier.fillMaxWidth().clickable(enabled = available) { select(i, true) }.padding(vertical = 14.dp),
@@ -216,11 +274,31 @@ internal fun SpeakDialog(
 
 private fun Book.canListen(index: Int) = chapters[index].let { !it.volume && !it.locked }
 
+private suspend fun LibraryViewModel.speechCursor(entry: Book, target: Int, automatic: Boolean): SpeechCursor {
+    // 缓存标记和文件可能不同步。只有用户手动切章才允许 ensureChapter 回源。
+    val raw = if (automatic) paragraphs(entry.id, entry.chapters[target].id) else ensureChapter(entry.id, target)
+    val file = library.value.file
+    return withContext(Dispatchers.Default) {
+        val display = if (file.settings.cleanText) raw.map { file.markDisplay(entry, it) } else raw
+        val script = SpeechCursor(display)
+        check(script.text.isNotBlank()) {
+            if (automatic) "下一章没有可朗读的本地正文，已停止连读。" else "本章暂无可朗读正文。"
+        }
+        script
+    }
+}
+
+private fun speechRangeLabel(chapters: Int?) = when (chapters) {
+    null -> "连续朗读缓存章节"
+    1 -> "仅朗读本章"
+    else -> "读完 $chapters 章停止"
+}
+
 @Composable
 private fun <T> SpeechOption(
     enabled: Boolean, tones: ReaderTones, title: String, options: List<T>, label: (T) -> String, choose: (T) -> Unit,
 ) {
-    var expanded by remember { mutableStateOf(false) }
+    var expanded by remember(enabled) { mutableStateOf(false) }
     Box {
         TextButton(enabled = enabled, onClick = { expanded = true }) {
             Text(title, color = if (enabled) tones.ink else tones.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)

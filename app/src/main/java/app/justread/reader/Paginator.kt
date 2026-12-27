@@ -1,13 +1,9 @@
 package app.justread.reader
 
+import app.justread.text.ReaderParagraph
 import kotlin.math.roundToInt
 
-/**
- * One measured run of a paragraph on a page. [start] and [end] are UTF-16
- * offsets inside the source paragraph, so a slice can always be traced back
- * to the exact characters it shows. [text] is the raw source text without the
- * display-only indent.
- */
+/** 一页中的段落切片。[start] 和 [end] 是排版输入段落中的 UTF-16 偏移，净化后需经 [ChapterText] 转回原文。缩进不计入 [text]。 */
 data class PageSlice(
     val paragraphIndex: Int,
     val text: String,
@@ -30,13 +26,21 @@ data class Anchor(
     }
 }
 
-/** The same destination can be retried after a failed load without losing the search or end jump. */
+/** 只有带 [query] 的查找命中传入显示偏移。续读、目录和笔记传入原文偏移，重试沿用同一语义。 */
 internal data class ChapterJump(val chapter: Int, val anchor: Anchor, val toEnd: Boolean = false, val query: String? = null) {
+    /** 原文落在被净化掉的区间时仍保留其原始位置，直至用户实际移动。 */
+    fun resolve(text: ChapterText): ReaderPosition = when {
+        query != null || toEnd -> text.positionAt(resolve(text.paragraphs))
+        else -> ReaderPosition(anchor.clamped(text.raw))
+    }
+
+    /** 在显示文本内核对查找命中或定位末尾。 */
     fun resolve(paragraphs: List<String>, display: (String) -> String = { it }): Anchor {
         if (paragraphs.isEmpty()) return Anchor()
         val index = if (toEnd) paragraphs.lastIndex else anchor.paragraph.coerceIn(paragraphs.indices)
         val text = display(paragraphs[index])
-        val match = query?.let { text.indexOf(it) } ?: -1
+        // 同一段可以有多次命中。先验证所选显示偏移；旧锚点或正文变化才退回首次命中。
+        val match = query?.let { if (text.startsWith(it, anchor.offset)) anchor.offset else text.indexOf(it) } ?: -1
         val offset = when {
             toEnd -> text.length
             match >= 0 -> match
@@ -45,22 +49,27 @@ internal data class ChapterJump(val chapter: Int, val anchor: Anchor, val toEnd:
         return Anchor(index, text.safeOffset(offset))
     }
 
-    /** Bind the anchor to the same cleaned paragraphs that will be displayed and measured. */
+    /** 排版边界直接使用显示坐标的调用方无需原文映射。 */
     fun prepareLanding(
         raw: List<String>,
         display: (String) -> String,
         measure: (List<String>) -> List<List<PageSlice>>,
-    ): ChapterLanding {
-        val paragraphs = raw.map(display)
-        return ChapterLanding(paragraphs, resolve(paragraphs), measure(paragraphs))
-    }
+    ): ChapterLanding = prepareLanding(ChapterText(raw.map(display)) { ReaderParagraph(it) }, measure)
+
+    /** 预排版与落点解析共用同一份变换结果。 */
+    fun prepareLanding(text: ChapterText, measure: (List<String>) -> List<List<PageSlice>>): ChapterLanding =
+        ChapterLanding(text, resolve(text), measure(text.paragraphs))
 }
 
+/** 净化映射、落点和分页来自同一批段落。复用页缓存时按新跳转重新解析 [position]。 */
 internal data class ChapterLanding(
-    val paragraphs: List<String>,
-    val anchor: Anchor,
+    val text: ChapterText,
+    val position: ReaderPosition,
     val pages: List<List<PageSlice>>,
-)
+) {
+    val paragraphs get() = text.paragraphs
+    val anchor get() = position.displayedIn(text)
+}
 
 private fun String.safeOffset(offset: Int): Int {
     val at = offset.coerceIn(0, length)
@@ -73,7 +82,7 @@ private fun String.splitsPair(index: Int) =
 internal fun paragraphGap(itemIndex: Int, start: Int, gap: Int): Int =
     if (itemIndex > 0 && start == 0) gap else 0
 
-/** Build once per displayed chapter. Turning a page or scrolling a line then costs O(1). */
+/** 原文长度索引只随正文变化构建，分页和滚动通过原文锚点常数时间求进度。 */
 internal class ChapterOffsets(paragraphs: List<String>) {
     private val starts = LongArray(paragraphs.size + 1).apply {
         paragraphs.forEachIndexed { index, text -> this[index + 1] = this[index] + text.length }
